@@ -150,10 +150,10 @@ func (s *Server) Handler() http.Handler {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error_code": "PROJECT_ROUTE_UNQUALIFIED"})
 				return
 			}
-			if projectRouteIsQualified(pattern) {
+			if projectRouteRequiresACLContext(pattern) {
 				r = r.WithContext(context.WithValue(r.Context(), projectQualificationKey{}, s.projectRouteQualification))
 			}
-		} else if s.projectQualificationSet && (projectURLPattern(pattern) || projectRouteIsQualified(pattern)) {
+		} else if s.projectQualificationSet && (projectURLPattern(pattern) || projectRouteRequiresACLContext(pattern)) {
 			// An explicit qualification option with a missing service is a
 			// configuration error. Do not silently fall back to global roles.
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "PROJECT_ACCESS_UNAVAILABLE"})

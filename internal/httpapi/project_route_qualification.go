@@ -237,9 +237,15 @@ func projectURLPattern(pattern string) bool {
 func projectRouteIsQualified(pattern string) bool {
 	return len(projectRoutePermissions[pattern]) != 0 || ownerRouteQualification[pattern] || isHubPluginAdminPattern(pattern) ||
 		pattern == "GET /api/v1/projects" || pattern == "GET /api/v1/network/cockpit" ||
-		pattern == "PUT /api/v1/companion/capture-uploads/{ticket_id}" ||
 		(strings.HasPrefix(pattern, "GET /api/v1/stage-devices/") && pattern != "GET /api/v1/stage-devices/runtime") ||
 		strings.Contains(pattern, " /api/v1/system/audio/")
+}
+
+func projectRouteRequiresACLContext(pattern string) bool {
+	// This upload is authenticated by a Companion runtime session and scoped
+	// ticket, not a browser session. It still needs the explicit qualification
+	// mode context so issuerless legacy tickets fail closed.
+	return projectRouteIsQualified(pattern) || pattern == "PUT /api/v1/companion/capture-uploads/{ticket_id}"
 }
 
 func qualifyProjectRoute(w http.ResponseWriter, r *http.Request, auth *userauth.Service, session userauth.Session, token string) (*http.Request, bool) {

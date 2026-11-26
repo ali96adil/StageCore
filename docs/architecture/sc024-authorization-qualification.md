@@ -2518,6 +2518,9 @@ readiness and Snapshot checks. ACL-qualified capture upload now rejects active
 issuerless or legacy tickets before reading the body or starting a bulk job,
 with `CAPTURE_UPLOAD_LEGACY_TICKET_REQUIRES_REISSUE`. It leaves the old ticket
 active so a currently authorized operation can issue a replacement. The
+capture endpoint receives qualification context without being classified as a
+browser-session route; its Companion runtime session and scoped ticket remain
+its authentication boundary. The
 read-only Owner preview reports verifiable gates for active operational
 sessions, GO/STOP/Blackout grant consistency, and active issuerless capture
 tickets; overall readiness is derived from those gates plus unresolved
