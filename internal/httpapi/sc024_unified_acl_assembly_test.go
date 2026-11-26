@@ -1,12 +1,16 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -71,7 +75,8 @@ func TestSC024UnifiedScopedACLAssemblyRoleAndProjectMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	operatorGrants := []projectaccess.Permission{
-		projectaccess.ProjectView, projectaccess.CueEdit, projectaccess.MediaRead,
+		projectaccess.ProjectView, projectaccess.ProjectEdit, projectaccess.CueEdit,
+		projectaccess.MediaRead, projectaccess.MediaUpload,
 		projectaccess.CapsuleExport, projectaccess.AudioControl,
 		projectaccess.RehearsalControl, projectaccess.DeviceConfigure,
 	}
@@ -135,6 +140,7 @@ func TestSC024UnifiedScopedACLAssemblyRoleAndProjectMatrix(t *testing.T) {
 		WithOperatorCuePublish(h.auth, projects, publish.New(projects, capability.NewRegistry())),
 		WithOperatorRuntime(h.auth, projects, runtime),
 		WithScopedProjectFilesRead(h.auth, access),
+		WithScopedProjectMediaUpload(h.auth, access, projects, objects),
 		WithScopedProjectMediaDownload(h.auth, access, projects, objects),
 		WithScopedOperatorShowCapsules(h.auth, capsules, root, access),
 		WithScopedLocalCapsuleExports(h.auth, access, root),
@@ -183,6 +189,55 @@ func TestSC024UnifiedScopedACLAssemblyRoleAndProjectMatrix(t *testing.T) {
 		request(login, http.MethodGet, "/api/v1/projects/"+projectB.ID+"/files/"+mediaA.Version.ID+"/download", "", http.StatusNotFound)
 		request(login, http.MethodGet, "/api/v1/projects/"+projectA.ID+"/stage-devices", "", http.StatusOK)
 		request(login, http.MethodGet, "/api/v1/projects/"+projectB.ID+"/stage-devices", "", http.StatusNotFound)
+	}
+
+	// Exercise project media upload in the same Router as the qualified Project,
+	// Vault, Companion, Runtime, and Owner routes. Operator upload authority is
+	// Project-scoped; a Viewer cannot inherit it from MediaRead or global role.
+	fixture := []byte("unified ACL managed media fixture")
+	fixtureSum := sha256.Sum256(fixture)
+	fixtureHash := hex.EncodeToString(fixtureSum[:])
+	uploadMedia := func(login userauth.Credential, projectID, filename string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := authenticatedExecutionEnvironmentRequest(t, login.Token, login.CSRFToken,
+			http.MethodPost, "/api/v1/projects/"+projectID+"/files", fixture)
+		req.Header.Set("X-Project-File-Name", filename)
+		req.Header.Set("X-Project-Asset-Name", "Unified media fixture")
+		req.Header.Set("Content-Type", "application/octet-stream")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	operatorUpload := uploadMedia(operatorLogin, projectA.ID, "operator-fixture.bin")
+	if operatorUpload.Code != http.StatusCreated || !strings.Contains(operatorUpload.Body.String(), fixtureHash) {
+		t.Fatalf("Project A operator upload status=%d body=%s", operatorUpload.Code, operatorUpload.Body.String())
+	}
+	var uploaded struct {
+		Version string `json:"content_version_id"`
+		Hash    string `json:"content_hash"`
+		Size    int64  `json:"size_bytes"`
+	}
+	if err := json.Unmarshal(operatorUpload.Body.Bytes(), &uploaded); err != nil ||
+		uploaded.Version == "" || uploaded.Hash != fixtureHash || uploaded.Size != int64(len(fixture)) {
+		t.Fatalf("managed upload response=%+v err=%v body=%s", uploaded, err, operatorUpload.Body.String())
+	}
+	vaultFile, vaultObject, err := objects.OpenObject(ctx, uploaded.Hash)
+	if err != nil {
+		t.Fatalf("open integrated uploaded Vault object: %v", err)
+	}
+	stored, readErr := io.ReadAll(vaultFile)
+	closeErr := vaultFile.Close()
+	if readErr != nil || closeErr != nil || !bytes.Equal(stored, fixture) || vaultObject.SizeBytes != int64(len(fixture)) {
+		t.Fatalf("integrated Vault bytes=%q object=%+v read=%v close=%v", stored, vaultObject, readErr, closeErr)
+	}
+	if denied := uploadMedia(operatorLogin, projectB.ID, "cross-project.bin"); denied.Code != http.StatusNotFound {
+		t.Fatalf("Project A Operator grant uploaded into Project B: status=%d body=%s", denied.Code, denied.Body.String())
+	}
+	if denied := uploadMedia(viewerLogin, projectA.ID, "viewer-upload.bin"); denied.Code != http.StatusNotFound {
+		t.Fatalf("Viewer with MediaRead inherited upload access: status=%d body=%s", denied.Code, denied.Body.String())
+	}
+	if accepted := uploadMedia(owner, projectB.ID, "owner-project-b.bin"); accepted.Code != http.StatusCreated {
+		t.Fatalf("Owner could not upload to administered Project B: status=%d body=%s", accepted.Code, accepted.Body.String())
 	}
 	ownerListing := request(owner, http.MethodGet, "/api/v1/projects", "", http.StatusOK)
 	if !strings.Contains(ownerListing, projectA.ID) || !strings.Contains(ownerListing, projectB.ID) {
