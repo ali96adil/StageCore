@@ -28,9 +28,13 @@ import (
 	"github.com/ali96adil/StageCore/internal/deployment"
 	"github.com/ali96adil/StageCore/internal/doctor"
 	"github.com/ali96adil/StageCore/internal/domain"
+	"github.com/ali96adil/StageCore/internal/httpapi"
 	"github.com/ali96adil/StageCore/internal/projectaccess"
+	"github.com/ali96adil/StageCore/internal/securityaudit"
+	"github.com/ali96adil/StageCore/internal/showcapsule"
 	"github.com/ali96adil/StageCore/internal/snapshot"
 	"github.com/ali96adil/StageCore/internal/store"
+	"github.com/ali96adil/StageCore/internal/userauth"
 	stagevault "github.com/ali96adil/StageCore/internal/vault"
 	"github.com/pressly/goose/v3"
 )
@@ -241,6 +245,9 @@ func TestIsolatedInstalledCopyProjectACLAndVaultRollback(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		if err := runInstalledCopyACLQualification(ctx, candidate.DB, candidateStore, migratedVault, project.ID, created.ID, root); err != nil {
+			return fmt.Errorf("explicit ACL qualification router rehearsal: %w", err)
+		}
 		if err := candidateAccess.SetPermissions(ctx, "rollback-owner", "rollback-operator", project.ID, nil); err != nil {
 			return err
 		}
@@ -398,6 +405,95 @@ func TestIsolatedInstalledCopyProjectACLAndVaultRollback(t *testing.T) {
 	if err != nil || reopenedSnapshot.ContentHash != published.ContentHash || !bytes.Equal(reopenedSnapshot.Manifest, published.Manifest) {
 		t.Fatalf("forward migration changed restored Snapshot: %+v err=%v", reopenedSnapshot, err)
 	}
+}
+
+func runInstalledCopyACLQualification(
+	ctx context.Context,
+	database *sql.DB,
+	projects *store.Store,
+	objects *stagevault.Vault,
+	projectID, unrelatedProjectID, root string,
+) error {
+	auth, err := userauth.New(database)
+	if err != nil {
+		return err
+	}
+	access, err := projectaccess.New(database)
+	if err != nil {
+		return err
+	}
+	owner, err := auth.CreateUser(ctx, "installed-copy-acl-owner", "qualification-passphrase", userauth.RoleOwner)
+	if err != nil {
+		return err
+	}
+	operator, err := auth.CreateUser(ctx, "installed-copy-acl-operator", "qualification-passphrase", userauth.RoleOperator)
+	if err != nil {
+		return err
+	}
+	viewer, err := auth.CreateUser(ctx, "installed-copy-acl-viewer", "qualification-passphrase", userauth.RoleViewer)
+	if err != nil {
+		return err
+	}
+	for _, userID := range []string{operator.ID, viewer.ID} {
+		if err := access.SetPermissions(ctx, owner.ID, userID, projectID, []projectaccess.Permission{projectaccess.ProjectView}); err != nil {
+			return err
+		}
+	}
+	capsules, err := showcapsule.New(projects, objects, clock.Real{})
+	if err != nil {
+		return err
+	}
+	audit, err := securityaudit.New(database, nil)
+	if err != nil {
+		return err
+	}
+	assembly := httpapi.ProjectACLAssembly{
+		Auth: auth, Access: access, Projects: projects, Vault: objects,
+		Capsules: capsules, CapsuleRoot: filepath.Join(root, "show-capsules"), Audit: audit,
+	}
+	if err := assembly.Validate(); err != nil {
+		return err
+	}
+	// Exercise the same whole-router option used by explicit Hub qualification,
+	// against only the disposable installed-copy database and Vault.
+	handler := httpapi.New(
+		httpapi.WithOperatorProjects(auth, projects),
+		httpapi.WithProjectACLAssembly(assembly),
+	).Handler()
+
+	for _, candidate := range []struct {
+		name string
+		user userauth.ManagedUser
+	}{{"owner", owner}, {"operator", operator}, {"viewer", viewer}} {
+		credential, err := auth.Login(ctx, candidate.user.Username, "qualification-passphrase", "127.0.0.1")
+		if err != nil {
+			return fmt.Errorf("login qualification %s: %w", candidate.name, err)
+		}
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+		request.RemoteAddr = "127.0.0.1:49321"
+		request.AddCookie(&http.Cookie{Name: "stagecore_session", Value: credential.Token})
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			return fmt.Errorf("qualification %s project list returned %d: %s", candidate.name, response.Code, response.Body.String())
+		}
+		body := response.Body.String()
+		switch candidate.name {
+		case "owner":
+			if !strings.Contains(body, projectID) || !strings.Contains(body, unrelatedProjectID) {
+				return fmt.Errorf("qualification Owner did not retain both installed-copy projects: %s", body)
+			}
+		case "operator", "viewer":
+			if !strings.Contains(body, projectID) || strings.Contains(body, unrelatedProjectID) {
+				return fmt.Errorf("qualification %s Project isolation failed: %s", candidate.name, body)
+			}
+		}
+	}
+	preview, err := access.PreviewProjectCutover(ctx, owner.ID)
+	if err != nil || preview.ReadyForCutover || preview.Enforced {
+		return fmt.Errorf("qualification Owner preview must remain blocked and read-only: preview=%+v err=%v", preview, err)
+	}
+	return nil
 }
 
 func runIsolatedInstalledCopyScenario(t *testing.T, unreadyRequests int64, reports []doctor.Report, wantRollback bool, wantErr error, wantErrorText string) {

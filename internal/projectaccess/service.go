@@ -1,7 +1,7 @@
 // Package projectaccess implements StageCore's Project-scoped access policy.
-// It is wired only in opt-in SC-024 qualification assemblies; the production
-// Hub does not install it into HTTP, GO, Vault, Companion or device routes.
-// Migration/data alone is not enforcement.
+// The production Hub defaults to its legacy policy. This service participates
+// in the coordinated SC-024 qualification assembly only when explicitly
+// selected; migrations and prepared grants alone are not enforcement.
 package projectaccess
 
 import (

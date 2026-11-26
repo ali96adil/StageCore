@@ -24,7 +24,8 @@ type projectRouteGrant struct {
 }
 
 // WithProjectRouteQualification applies the explicitly reviewed browser route
-// policy. Keep it out of the Hub assembly until the remaining routes qualify.
+// policy. Production Hub wiring is limited to the atomic ACL assembly; direct
+// use remains available to isolated route-qualification tests.
 func WithProjectRouteQualification(access *projectaccess.Service) Option {
 	return func(s *Server) {
 		s.projectRouteQualification = access
@@ -236,6 +237,7 @@ func projectURLPattern(pattern string) bool {
 func projectRouteIsQualified(pattern string) bool {
 	return len(projectRoutePermissions[pattern]) != 0 || ownerRouteQualification[pattern] || isHubPluginAdminPattern(pattern) ||
 		pattern == "GET /api/v1/projects" || pattern == "GET /api/v1/network/cockpit" ||
+		pattern == "PUT /api/v1/companion/capture-uploads/{ticket_id}" ||
 		(strings.HasPrefix(pattern, "GET /api/v1/stage-devices/") && pattern != "GET /api/v1/stage-devices/runtime") ||
 		strings.Contains(pattern, " /api/v1/system/audio/")
 }

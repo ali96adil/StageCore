@@ -33,9 +33,9 @@ func (a ProjectACLAssembly) Validate() error {
 	return nil
 }
 
-// WithProjectACLAssembly is the sole production entry point for the staged
-// Project ACL. Keep the feature-specific routes together so production cannot
-// enable Media Upload or another ACL surface by itself. The legacy project,
+// WithProjectACLAssembly is the sole Hub assembly entry point for opt-in
+// Project ACL qualification. Keep feature-specific routes together so the Hub
+// cannot enable Media Upload or another ACL surface by itself. The legacy project,
 // show-capsule and device handlers already consume the route qualification
 // context, so they must remain registered only once by their normal options.
 func WithProjectACLAssembly(assembly ProjectACLAssembly) Option {

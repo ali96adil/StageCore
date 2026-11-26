@@ -70,6 +70,18 @@ func handleCompanionCaptureUpload(
 		writeJSON(w, http.StatusForbidden, map[string]any{"error_code": "CAPTURE_UPLOAD_SCOPE_MISMATCH"})
 		return
 	}
+	if qualificationAccess(r, nil) != nil &&
+		(!ticket.IssuerRequiresProjectGrants || strings.TrimSpace(ticket.IssuerBrowserSessionID) == "") {
+		// Pre-ACL and issuerless Companion tickets cannot prove which browser
+		// principal authorized this upload. Leave the ticket active so a current
+		// project-scoped operation can issue a replacement without losing the
+		// Companion's completed capture.
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error_code": "CAPTURE_UPLOAD_LEGACY_TICKET_REQUIRES_REISSUE",
+			"retryable":  false,
+		})
+		return
+	}
 
 	if r.ContentLength < 0 {
 		writeJSON(w, http.StatusLengthRequired, map[string]any{"error_code": "CAPTURE_UPLOAD_CONTENT_LENGTH_REQUIRED"})

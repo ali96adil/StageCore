@@ -2498,3 +2498,38 @@ to activate Project ACL on Pi. The Owner impact preview remains read-only,
 Blackout, old Companion/ticket deployment compatibility, and complete
 installed-copy cutover/rollback rehearsal remain gates. No Migration 53,
 production data, service, device, or assignment changed.
+
+## SC-023/SC-024 continuation · 2026-11-26 · installed-copy and Companion gates
+
+The isolated updater regression now composes `WithProjectACLAssembly` against
+the migrated disposable installed-copy database and Vault before exercising
+rollback. It logs in temporary Owner, Operator and Viewer accounts, checks
+Owner visibility and scoped Project visibility, and confirms the Owner preview
+remains blocked. The candidate is then deliberately made unhealthy; the real
+Snapshotter restores the old executable/configuration, SQLite state, grants,
+published Cue/Snapshot, and Vault bytes. Linux ARM64 normal and Race runs pass.
+The installer and updater service are real, but systemd/Doctor and the candidate
+binary remain test doubles; this does not qualify a booted Hub process or Pi.
+
+Two Companion boundaries are now explicit. The control-surface protocol has
+no attributable human Operator/session, so Companion GO is denied only in
+explicit ACL qualification mode; legacy mode retains its prior assignment,
+readiness and Snapshot checks. ACL-qualified capture upload now rejects active
+issuerless or legacy tickets before reading the body or starting a bulk job,
+with `CAPTURE_UPLOAD_LEGACY_TICKET_REQUIRES_REISSUE`. It leaves the old ticket
+active so a currently authorized operation can issue a replacement. The
+read-only Owner preview reports verifiable gates for active operational
+sessions, GO/STOP/Blackout grant consistency, and active issuerless capture
+tickets; overall readiness is derived from those gates plus unresolved
+cutover/physical evidence, and remains blocked.
+
+Red-first regressions cover issuerless upload rejection, preservation of the
+legacy upload path, and the qualification Companion GO denial. Focused HTTP API
+and Project Access tests pass under Race; `go vet` and diff checks pass. The
+macOS host's Docker daemon was unavailable, so the installed-copy tests ran in
+a temporary local Colima Linux ARM64 VM. No Pi, Production Hub, device, or
+production ACL was changed. Software Cutover Qualification remains NO-GO until
+the Companion protocol carries a grant-checkable human principal and the
+remaining route/async-delivery gates have machine-verifiable evidence;
+Production Activation remains NO-GO pending independent hardware safety
+qualification and explicit deployment approval.

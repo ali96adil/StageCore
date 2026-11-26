@@ -200,6 +200,23 @@ func TestCompanionCaptureUploadSuccessReplayAndCompletedTicketReference(t *testi
 	}
 }
 
+func TestCompanionCaptureUploadRejectsIssuerlessLegacyTicketInACLQualification(t *testing.T) {
+	h := newCaptureUploadHarness(t, bulk.ModeEdit, true)
+	payload := []byte("legacy capture ticket must be reissued for project ACL")
+	ticket := h.ticket(t, "capture-legacy-ticket-qualification", payload)
+
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, h.request(ticket, bytes.NewReader(payload), int64(len(payload))))
+	if response.Code != http.StatusConflict ||
+		!strings.Contains(response.Body.String(), `"error_code":"CAPTURE_UPLOAD_LEGACY_TICKET_REQUIRES_REISSUE"`) {
+		t.Fatalf("ACL qualification accepted issuerless legacy ticket: HTTP %d %s", response.Code, response.Body.String())
+	}
+	stored, err := h.store.GetCompanionUploadTicket(h.ctx, ticket.Ticket.ID)
+	if err != nil || stored.Status != store.CompanionUploadTicketActive {
+		t.Fatalf("legacy ticket should remain untouched for explicit reissue: %+v err=%v", stored, err)
+	}
+}
+
 func TestCompanionCaptureUploadSuppressesResultAfterRuntimeSessionRevocation(t *testing.T) {
 	h := newCaptureUploadHarness(t, bulk.ModeEdit)
 	payload := []byte("capture whose session ends at commit")
@@ -233,7 +250,7 @@ func TestCompanionCaptureUploadSuppressesResultAfterRuntimeSessionRevocation(t *
 }
 
 func TestCompanionCaptureUploadSuppressesResultAfterIssuerGrantRevocation(t *testing.T) {
-	h := newCaptureUploadHarness(t, bulk.ModeEdit)
+	h := newCaptureUploadHarness(t, bulk.ModeEdit, true)
 	access, err := projectaccess.New(h.handle.DB)
 	if err != nil {
 		t.Fatal(err)
