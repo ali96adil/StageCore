@@ -61,12 +61,14 @@ type CutoverImpactPreview struct {
 	AuthorityCaveat          string              `json:"authority_caveat"`
 }
 
-// CutoverGate records the read-only evidence used to derive readiness. A
-// false gate is a blocker; callers cannot mark a gate ready through this API.
+// CutoverGate records the read-only evidence used to derive readiness. Gates
+// without machine-verifiable evidence remain blockers; callers cannot mark a
+// gate ready through this API.
 type CutoverGate struct {
-	ID       string `json:"id"`
-	Ready    bool   `json:"ready"`
-	Evidence string `json:"evidence"`
+	ID         string `json:"id"`
+	Verifiable bool   `json:"verifiable"`
+	Ready      bool   `json:"ready"`
+	Evidence   string `json:"evidence"`
 }
 
 type cutoverSubject struct {
@@ -225,9 +227,9 @@ func (s *Service) PreviewProjectCutover(ctx context.Context, actingOwnerID strin
 		activeSessionReady = false
 		activeSessionEvidence = "An active " + activeType + " session was observed."
 	}
-	gates = append(gates, CutoverGate{ID: "ACTIVE_OPERATIONAL_SESSION_BLOCKS_CUTOVER", Ready: activeSessionReady, Evidence: activeSessionEvidence})
+	gates = append(gates, CutoverGate{ID: "ACTIVE_OPERATIONAL_SESSION_BLOCKS_CUTOVER", Verifiable: true, Ready: activeSessionReady, Evidence: activeSessionEvidence})
 	goSafetyGateIndex := len(gates)
-	gates = append(gates, CutoverGate{ID: "GO_WITHOUT_INDEPENDENT_STOP_AND_BLACKOUT_GRANTS", Ready: true, Evidence: "No prepared GO grant has yet been evaluated."})
+	gates = append(gates, CutoverGate{ID: "GO_WITHOUT_INDEPENDENT_STOP_AND_BLACKOUT_GRANTS", Verifiable: true, Ready: true, Evidence: "No prepared GO grant has yet been evaluated."})
 	legacyTicketGate := companionUploadIssuerCutoverGate(ctx, tx)
 	gates = append(gates, legacyTicketGate)
 
@@ -289,9 +291,9 @@ func (s *Service) PreviewProjectCutover(ctx context.Context, actingOwnerID strin
 		gates[goSafetyGateIndex].Evidence = "Every prepared GO project grant observed has independent STOP and Blackout grants."
 	}
 	result.Gates = gates
-	result.ReadyForCutover = true
+	result.ReadyForCutover = len(result.Gates) != 0
 	for _, gate := range result.Gates {
-		if !gate.Ready {
+		if !gate.Verifiable || !gate.Ready {
 			result.ReadyForCutover = false
 			result.Blockers = append(result.Blockers, gate.ID)
 		}
@@ -362,6 +364,7 @@ func companionUploadIssuerCutoverGate(ctx context.Context, tx *sql.Tx) CutoverGa
 		gate.Evidence = "Could not count active issuerless Companion upload tickets: " + err.Error()
 		return gate
 	}
+	gate.Verifiable = true
 	gate.Ready = legacyActive == 0
 	if gate.Ready {
 		gate.Evidence = "No active Companion upload tickets without a required Project grant issuer were observed."

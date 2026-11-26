@@ -45,10 +45,13 @@ func TestCutoverPreviewOwnerOnlyReadOnlyAndLossesReflectLiveGrants(t *testing.T)
 			t.Fatalf("cutover gate IDs must be unique and non-empty: %+v", report.Gates)
 		}
 		seenGates[gate.ID] = true
-		if blockers[gate.ID] == gate.Ready {
+		if blockers[gate.ID] == (gate.Verifiable && gate.Ready) {
 			t.Fatalf("cutover gate/blocker mismatch: gate=%+v blockers=%v", gate, report.Blockers)
 		}
-		allGatesReady = allGatesReady && gate.Ready
+		if !gate.Verifiable && gate.Ready {
+			t.Fatalf("an unverified cutover gate cannot be marked ready: %+v", gate)
+		}
+		allGatesReady = allGatesReady && gate.Verifiable && gate.Ready
 	}
 	if report.ReadyForCutover != allGatesReady {
 		t.Fatalf("cutover readiness was not derived from gates: ready=%v gates=%+v", report.ReadyForCutover, report.Gates)
@@ -59,8 +62,20 @@ func TestCutoverPreviewOwnerOnlyReadOnlyAndLossesReflectLiveGrants(t *testing.T)
 			issuerGate = &report.Gates[i]
 		}
 	}
-	if issuerGate == nil || !issuerGate.Ready {
+	if issuerGate == nil || !issuerGate.Verifiable || !issuerGate.Ready {
 		t.Fatalf("current schema with no active issuerless ticket should pass that verifiable gate: %+v", report.Gates)
+	}
+	var unverifiedGate bool
+	for _, gate := range report.Gates {
+		if !gate.Verifiable {
+			unverifiedGate = true
+			if gate.Ready || !blockers[gate.ID] {
+				t.Fatalf("missing evidence must remain a blocker, not be treated as pass: %+v", gate)
+			}
+		}
+	}
+	if !unverifiedGate {
+		t.Fatalf("cutover preview must expose gates it cannot verify: %+v", report.Gates)
 	}
 	find := func(userID string, preview projectaccess.CutoverImpactPreview) projectaccess.CutoverUserImpact {
 		t.Helper()
