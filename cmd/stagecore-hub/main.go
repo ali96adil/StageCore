@@ -61,6 +61,11 @@ func main() {
 		logger.Error("configuration failed", "error", err)
 		os.Exit(2)
 	}
+	aclMode, modeErr := parseProjectACLMode(os.Getenv("STAGECORE_PROJECT_ACL_MODE"))
+	if modeErr != nil {
+		logger.Error("Project ACL mode configuration rejected", "error", modeErr)
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -331,28 +336,31 @@ func main() {
 		logger.Warn("one or more enabled extensions failed runtime reconciliation", "error", err)
 	}
 
-	var audioScope *httpapi.StageAudioProjectScope
-	if id := strings.TrimSpace(os.Getenv("STAGECORE_AUDIO_PROJECT_ID")); id != "" {
-		access, err := projectaccess.New(application.DB.DB)
+	audioProjectID := strings.TrimSpace(os.Getenv("STAGECORE_AUDIO_PROJECT_ID"))
+	cameraProjectID, cameraRelayAddress, cameraRelayTokenFile := os.Getenv("STAGECORE_CAMERA_VIEW_PROJECT_ID"), os.Getenv("STAGECORE_CAMERA_VIEW_RELAY"), os.Getenv("STAGECORE_CAMERA_VIEW_TOKEN_FILE")
+	var projectAccess *projectaccess.Service
+	if aclMode == projectACLModeQualification || audioProjectID != "" || cameraProjectID != "" || cameraRelayAddress != "" || cameraRelayTokenFile != "" {
+		projectAccess, err = projectaccess.New(application.DB.DB)
 		if err != nil {
-			logger.Error("StageAudio project scope unavailable", "error", err)
+			logger.Error("Project access service unavailable", "error", err)
 			os.Exit(1)
 		}
-		audioScope = &httpapi.StageAudioProjectScope{ProjectID: id, Access: access, Vault: application.Vault}
+	}
+	var audioScope *httpapi.StageAudioProjectScope
+	if audioProjectID != "" {
+		audioScope = &httpapi.StageAudioProjectScope{ProjectID: audioProjectID, Access: projectAccess, Vault: application.Vault}
 	}
 	var cameraViewer *httpapi.ProjectCameraViewer
 	var cameraAccess *projectaccess.Service
-	if id, address, tokenFile := os.Getenv("STAGECORE_CAMERA_VIEW_PROJECT_ID"), os.Getenv("STAGECORE_CAMERA_VIEW_RELAY"), os.Getenv("STAGECORE_CAMERA_VIEW_TOKEN_FILE"); id != "" || address != "" || tokenFile != "" {
-		cameraViewer, err = httpapi.NewProjectCameraViewer(id, address, tokenFile)
-		if err == nil {
-			cameraAccess, err = projectaccess.New(application.DB.DB)
-		}
+	if cameraProjectID != "" || cameraRelayAddress != "" || cameraRelayTokenFile != "" {
+		cameraViewer, err = httpapi.NewProjectCameraViewer(cameraProjectID, cameraRelayAddress, cameraRelayTokenFile)
 		if err != nil {
 			logger.Error("project camera viewer configuration rejected", "error", err)
 			os.Exit(1)
 		}
+		cameraAccess = projectAccess
 	}
-	api := httpapi.New(
+	apiOptions := []httpapi.Option{
 		httpapi.WithOperatorCameraViewer(userAuth, cameraAccess, cameraViewer),
 		httpapi.WithOperatorWeb(),
 		httpapi.WithOperatorUSBManualDMX(userAuth, application.Store, usbManual),
@@ -415,7 +423,22 @@ func main() {
 		httpapi.WithSoftwareRepository(application.Software),
 		httpapi.WithBulkManager(application.Bulk),
 		httpapi.WithStorageHealth(application.StorageHealth),
-	)
+	}
+	if aclMode == projectACLModeQualification {
+		aclAssembly := httpapi.ProjectACLAssembly{
+			Auth: userAuth, Access: projectAccess, Projects: application.Store,
+			Vault: application.Vault, Capsules: showCapsules,
+			CapsuleRoot: filepath.Join(application.Config.DataRoot, "show-capsules"),
+			Audit:       application.SecurityAudit,
+		}
+		if err := aclAssembly.Validate(); err != nil {
+			logger.Error("Project ACL qualification assembly invalid", "error", err)
+			os.Exit(1)
+		}
+		apiOptions = append(apiOptions, httpapi.WithProjectACLAssembly(aclAssembly))
+		logger.Warn("Project ACL qualification mode enabled; production cutover readiness remains blocked until Owner preview and release gates pass")
+	}
+	api := httpapi.New(apiOptions...)
 	operatorHandler := httpapi.AuditDeniedRequests(api.Handler(), userAuth, application.SecurityAudit)
 	operatorCertificate, operatorHost, operatorPin, err := application.HubSecurity.OperatorTLSCertificate(ctx)
 	if err != nil {

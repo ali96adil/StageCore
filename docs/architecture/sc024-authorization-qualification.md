@@ -2465,3 +2465,36 @@ not written. This is best-effort cancellation: it cannot retract effects that
 occur before revocation is observed or guarantee termination of subprocesses
 spawned by the configured child. Whole-server SC-024 qualification remains
 open, and Production ACL remains disabled.
+
+## SC-023/SC-024 continuation · 2026-11-26 · atomic Hub qualification assembly
+
+The Production Assembler now has one coordinated entry point for the staged
+Project ACL: `httpapi.WithProjectACLAssembly`. `STAGECORE_PROJECT_ACL_MODE`
+defaults to `legacy`; only the explicit value `qualification` installs the
+assembly. Other values, including `true`, `production`, and `cutover`, are
+rejected. The previous RC tag and installed Pi environment were not changed.
+
+The atomic option adds route qualification, Owner grant administration and
+cutover preview, Owner capsule import review and plugin administration, and
+project-scoped Files list/upload/download and local Capsule export routes.
+Existing Project, Cue, Runtime, Show Capsule, and Stage Device handlers remain
+registered once; the route grant is passed through the authenticated request
+context so permission checks and final dispatch fences use the same Project
+authority. Missing assembly dependencies fail closed. The production source
+guard still rejects individual ACL options wired directly into the Hub.
+
+`TestSC024UnifiedScopedACLAssemblyRoleAndProjectMatrix` now uses this exact
+atomic option with the normal handlers and temporary SQLite/Vault. It covers
+Owner, ProjectEdit+MediaUpload Operator and Viewer behavior; cross-Project
+denial; managed content hash, size and stored bytes; Project/Cue/runtime/device
+metadata; Companion Vault scope; Owner-only grant and Capsule review routes.
+The focused Race run also covers independent GO/STOP/Blackout grants and
+revocation during delayed GO/JUMP dispatch. Existing isolated updater tests
+cover project grants, a published Snapshot, SQLite/Vault integrity and rollback.
+
+This is an integration point for isolated qualification, not an authorization
+to activate Project ACL on Pi. The Owner impact preview remains read-only,
+`enforced=false`, and `ready_for_cutover=false`; independent physical STOP and
+Blackout, old Companion/ticket deployment compatibility, and complete
+installed-copy cutover/rollback rehearsal remain gates. No Migration 53,
+production data, service, device, or assignment changed.

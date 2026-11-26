@@ -136,15 +136,11 @@ func TestSC024UnifiedScopedACLAssemblyRoleAndProjectMatrix(t *testing.T) {
 	root := t.TempDir()
 
 	handler := New(
-		WithScopedOperatorProjects(h.auth, projects, access),
+		WithOperatorProjects(h.auth, projects),
 		WithOperatorCuePublish(h.auth, projects, publish.New(projects, capability.NewRegistry())),
 		WithOperatorRuntime(h.auth, projects, runtime),
-		WithScopedProjectFilesRead(h.auth, access),
-		WithScopedProjectMediaUpload(h.auth, access, projects, objects),
-		WithScopedProjectMediaDownload(h.auth, access, projects, objects),
-		WithScopedOperatorShowCapsules(h.auth, capsules, root, access),
-		WithScopedLocalCapsuleExports(h.auth, access, root),
-		WithScopedOperatorStageDeviceReads(h.auth, devices, deviceRuntime, projects, access),
+		WithOperatorShowCapsules(h.auth, capsules, root),
+		WithOperatorStageDevices(h.auth, devices, deviceRuntime, projects),
 		WithOperatorTabletController(h.auth, devices, deviceRuntime, projects),
 		WithScopedOperatorStageAudio(h.auth, projects, audio, nil, stageaudio.NewShowFence(), audioScope),
 		WithCompanionAuth(companionAuth),
@@ -152,11 +148,10 @@ func TestSC024UnifiedScopedACLAssemblyRoleAndProjectMatrix(t *testing.T) {
 		WithVault(objects),
 		WithCompanionVaultScope(projects),
 		WithCompanionCaptureUpload(companionAuth, projects, objects, bulkManager),
-		WithOperatorProjectAccess(h.auth, access, projects, audit),
-		WithOwnerProjectCutoverPreview(h.auth, access),
-		WithOwnerCapsuleImportReview(h.auth, capsules, root),
-		WithOwnerPluginAdministration(h.auth),
-		WithProjectRouteQualification(access),
+		WithProjectACLAssembly(ProjectACLAssembly{
+			Auth: h.auth, Access: access, Projects: projects, Vault: objects,
+			Capsules: capsules, CapsuleRoot: root, Audit: audit,
+		}),
 		WithBulkManager(bulkManager),
 	).Handler()
 

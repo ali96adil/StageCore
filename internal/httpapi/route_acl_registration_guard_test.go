@@ -200,6 +200,49 @@ func TestSC024NoPartialProjectACLFeatureActivationInProduction(t *testing.T) {
 	}
 }
 
+func TestSC024ProductionAssemblerUsesSingleQualificationOnlyEntryPoint(t *testing.T) {
+	mainPath := filepath.Join("..", "..", "cmd", "stagecore-hub", "main.go")
+	source, err := os.ReadFile(mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), mainPath, source, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assemblyCalls []token.Pos
+	var qualificationBodies []*ast.BlockStmt
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch value := node.(type) {
+		case *ast.CallExpr:
+			if selector, ok := value.Fun.(*ast.SelectorExpr); ok && selector.Sel.Name == "WithProjectACLAssembly" {
+				assemblyCalls = append(assemblyCalls, value.Pos())
+			}
+		case *ast.IfStmt:
+			condition, ok := value.Cond.(*ast.BinaryExpr)
+			if !ok || condition.Op != token.EQL {
+				return true
+			}
+			left, leftOK := condition.X.(*ast.Ident)
+			right, rightOK := condition.Y.(*ast.Ident)
+			if leftOK && rightOK && left.Name == "aclMode" && right.Name == "projectACLModeQualification" {
+				qualificationBodies = append(qualificationBodies, value.Body)
+			}
+		}
+		return true
+	})
+	if len(assemblyCalls) != 1 || len(qualificationBodies) != 1 {
+		t.Fatalf("production ACL assembly calls=%d qualification gates=%d, want one each", len(assemblyCalls), len(qualificationBodies))
+	}
+	call := assemblyCalls[0]
+	for _, body := range qualificationBodies {
+		if body.Pos() <= call && call <= body.End() {
+			return
+		}
+	}
+	t.Fatal("atomic Project ACL assembly must remain inside the explicit qualification-mode gate")
+}
+
 func partialProjectACLReferences(source string, guardedOptions []string) ([]string, error) {
 	file, err := parser.ParseFile(token.NewFileSet(), "production.go", source, 0)
 	if err != nil {
@@ -250,10 +293,9 @@ func assemble() { _ = acl.WithProjectRouteQualification(nil) }
 	}
 }
 
-// Camera viewing and StageAudio media are separate, fixed-Project integrations
-// that use Project grants even while the general route cutover stays disabled.
-// Keep their grants tied to explicit configuration and their dedicated
-// handlers; these exceptions do not prove that the whole Hub ACL is atomic.
+// Camera viewing and StageAudio media remain separate fixed-Project
+// integrations. Their per-service Project scoping must stay tied to explicit
+// configuration even when the atomic whole-router qualification mode is used.
 func TestSC024CameraAndStageAudioProjectScopesRemainOptIn(t *testing.T) {
 	mainPath := filepath.Join("..", "..", "cmd", "stagecore-hub", "main.go")
 	source, err := os.ReadFile(mainPath)
@@ -270,12 +312,13 @@ func TestSC024CameraAndStageAudioProjectScopesRemainOptIn(t *testing.T) {
 		}
 	}
 
-	assertProductionProjectScopeInitIsGated(t, mainPath, "STAGECORE_AUDIO_PROJECT_ID",
-		"projectaccess.New(application.DB.DB)",
-		"audioScope = &httpapi.StageAudioProjectScope{ProjectID: id, Access: access, Vault: application.Vault}")
-	assertProductionProjectScopeInitIsGated(t, mainPath, "STAGECORE_CAMERA_VIEW_PROJECT_ID",
-		"cameraViewer, err = httpapi.NewProjectCameraViewer(id, address, tokenFile)",
-		"cameraAccess, err = projectaccess.New(application.DB.DB)")
+	assertProductionProjectScopeInitIsGated(t, mainPath, "aclMode == projectACLModeQualification",
+		"projectAccess, err = projectaccess.New(application.DB.DB)")
+	assertProductionProjectScopeInitIsGated(t, mainPath, "audioProjectID != \"\"",
+		"audioScope = &httpapi.StageAudioProjectScope{ProjectID: audioProjectID, Access: projectAccess, Vault: application.Vault}")
+	assertProductionProjectScopeInitIsGated(t, mainPath, "cameraProjectID != \"\"",
+		"cameraViewer, err = httpapi.NewProjectCameraViewer(cameraProjectID, cameraRelayAddress, cameraRelayTokenFile)",
+		"cameraAccess = projectAccess")
 }
 
 func assertProductionProjectScopeInitIsGated(t *testing.T, filename, environmentKey string, bodyMarkers ...string) {

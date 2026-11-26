@@ -388,3 +388,23 @@ full package normal/Race tests plus `go vet` pass. This closes one delivery
 boundary; SC-024 remains partial pending the complete route/policy and
 asynchronous-delivery audit, Companion compatibility, and cutover qualification.
 Project ACL remains disabled.
+
+## SC-023/SC-024 Production Assembler checkpoint · 2026-11-26
+
+`httpapi.WithProjectACLAssembly` now provides the single atomic qualification
+entry point from the Hub Production Assembler. The default mode remains
+`legacy`; only `STAGECORE_PROJECT_ACL_MODE=qualification` installs the complete
+staged Project route qualifier, Owner grant/preview/import/plugin boundaries,
+and scoped Project Files and Capsule routes. The source guard continues to
+reject direct partial-option wiring. The unified isolated Router test now uses
+this exact assembly and verifies grants, project isolation, managed Vault
+bytes, Companion scope and Owner boundaries. Focused Race coverage verifies
+GO/STOP/Blackout separation and delayed dispatch revocation; existing
+isolated-update regressions cover rollback and legacy Snapshot/data integrity.
+
+This closes the missing Production Assembler integration point, not the
+cutover itself. The setting remains off on Pi and the existing no-output tag
+is unchanged. Owner impact preview intentionally remains
+`ready_for_cutover=false`; deployed Companion compatibility and a full
+disposable installed-copy cutover/rollback rehearsal remain before production
+activation. See [SC-024 authorization qualification](sc024-authorization-qualification.md).

@@ -29,6 +29,7 @@ type Server struct {
 	projectMediaUpload        bool
 	projectRouteQualification *projectaccess.Service
 	projectQualificationSet   bool
+	projectACLAssemblyFailure error
 	pluginAdminGuard          func(http.ResponseWriter, *http.Request)
 	software                  *software.Repository
 	bulk                      *bulk.Manager
@@ -131,10 +132,14 @@ func (s *Server) handleCompanionRuntime(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) Handler() http.Handler {
-	if s.pluginAdminGuard == nil && !s.projectQualificationSet {
+	if s.pluginAdminGuard == nil && !s.projectQualificationSet && s.projectACLAssemblyFailure == nil {
 		return s.mux
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.projectACLAssemblyFailure != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "PROJECT_ACCESS_UNAVAILABLE"})
+			return
+		}
 		_, pattern := s.mux.Handler(r)
 		if s.pluginAdminGuard != nil && isHubPluginAdminPattern(pattern) {
 			s.pluginAdminGuard(w, r)
