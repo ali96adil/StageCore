@@ -122,6 +122,8 @@ function errorMessage(error) {
 }
 
 async function api(path, options = {}) {
+  const requestUser = state.user;
+  const requestCSRF = state.csrf;
   const method = (options.method || "GET").toUpperCase();
   const headers = new Headers(options.headers || {});
   if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
@@ -151,7 +153,7 @@ async function api(path, options = {}) {
     const error = new Error(`HTTP ${response.status}`);
     error.status = response.status;
     error.payload = payload;
-    if (response.status === 401) showLogin("Your session is no longer valid. Sign in again.");
+    if (response.status === 401 && state.user === requestUser && state.csrf === requestCSRF) showLogin("Your session is no longer valid. Sign in again.");
     throw error;
   }
   return payload;

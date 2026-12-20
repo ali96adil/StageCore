@@ -291,3 +291,18 @@ test("Runtime renders usable controls before slow Preflight and keeps SHOW disab
   await ctx.renderRuntime(false);
   assert.equal(preflightReads, 2, "an expired Preflight cache triggers one live refresh");
 });
+
+test("HTTP 401 terminates only the session which started the request", async () => {
+  const apiSource = app.slice(app.indexOf("async function api("), app.indexOf("function canEdit("));
+  for (const change of ["user", "csrf", "none"]) {
+    const state = {user: {}, csrf: "first"};
+    let logins = 0;
+    const context = {state, Headers, showLogin() { logins++; }, fetch: async () => {
+      if (change === "user") state.user = {};
+      if (change === "csrf") state.csrf = "next";
+      return {ok: false, status: 401, text: async () => ""};
+    }};
+    await assert.rejects(vm.runInNewContext(apiSource + "; api('/test')", context), /HTTP 401/);
+    assert.equal(logins, change === "none" ? 1 : 0);
+  }
+});

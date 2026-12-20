@@ -31,7 +31,7 @@ async function renderSecurityHTML(api) {
   const element = {addEventListener() {}};
   const context = {
     api,
-    state: {user: {role: "OWNER"}},
+    state: {page: "security", user: {role: "OWNER"}},
     content,
     el: () => element,
     esc: (value) => String(value ?? ""),
@@ -67,7 +67,7 @@ async function renderSecurityHarness(api) {
   const content = {innerHTML: "", querySelectorAll: () => []};
   const context = {
     api,
-    state: {user: {role: "OWNER"}},
+    state: {page: "security", user: {role: "OWNER"}},
     content,
     el,
     esc: (value) => String(value ?? ""),
@@ -297,4 +297,39 @@ test("grant editor is visibly gated and confirms not-enforced writes", () => {
   assert.match(source, /json: \{ access_level: level \}/);
   assert.match(source, /Store \$\{level\} access for this account\?/);
   assert.match(source, /result\.phase !== "PREPARED_NOT_ENFORCED"/);
+});
+
+test("Delayed Owner results do not render into another page or session", async () => {
+  for (const change of [
+    state => { state.page = "runtime"; },
+    state => { state.user = {role: "OWNER"}; },
+    state => { state.csrf = "renewed"; },
+    state => { state.user.role = "VIEWER"; },
+  ]) {
+    const state = {page: "security", user: {role: "OWNER"}};
+    const content = {innerHTML: "current"};
+    const context = {state, content, securityLoad: async () => {
+      change(state);
+      return {users: [], companions: []};
+    }};
+    await vm.runInNewContext(renderFunction + "; renderSecurity()", context);
+    assert.equal(content.innerHTML, "current");
+  }
+});
+
+test("A stale Owner request cannot start follow-up project reads in a new session", async () => {
+  const state = {user: {role: "OWNER"}, csrf: "initial"};
+  const calls = [];
+  const api = async path => {
+    calls.push(path);
+    if (path.endsWith("/cutover-preview")) {
+      state.csrf = "different";
+      return {enforced: false};
+    }
+    if (path === "/api/v1/projects") return {projects: []};
+    return basePayload(path);
+  };
+  await vm.runInNewContext(loadFunction + "; securityLoad()", {api, state});
+  assert.ok(calls.includes("/api/v1/project-access/cutover-preview"));
+  assert.ok(!calls.includes("/api/v1/projects"));
 });

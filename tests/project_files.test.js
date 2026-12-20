@@ -67,7 +67,7 @@ async function renderProjectFiles(language, search = "") {
     errorMessage: () => "error",
   };
   await vm.runInNewContext(`${source}\nrenderScopedProjectFiles("", ${JSON.stringify(search)});`, context);
-  return {html: content.innerHTML, requests};
+  return {html: content.innerHTML, requests, context, payload};
 }
 
 test("Project Files usage summary distinguishes total entries and logical Vault bytes in English", async () => {
@@ -94,4 +94,98 @@ test("Project Files preserves server search and reports matching result count", 
   assert.match(html, /Showing 1 \/ 2 entries/);
   assert.match(html, /value="Opening"/);
   assert.match(html, /maxlength="128"/);
+});
+
+test("Files drops searches when the project, user or session changes", async () => {
+  for (const change of [
+    s => { s.project.project_id = "show-b"; },
+    s => { s.user = {id: "operator-b"}; },
+    s => { s.csrf = "renewed"; },
+  ]) {
+    const {context, requests} = await renderProjectFiles("en", "private");
+    change(context.state);
+    await context.renderScopedProjectFiles();
+    assert.doesNotMatch(requests.at(-1), /q=private/);
+  }
+});
+
+test("Files ignores late results and errors from a previous session on the same project", async () => {
+  for (const failed of [false, true]) {
+    const {context, payload} = await renderProjectFiles("en");
+    const pending = Promise.withResolvers();
+    context.api = () => pending.promise;
+    const render = context.renderScopedProjectFiles();
+    context.state.user = {id: "other"};
+    context.content.innerHTML = "new session";
+    if (failed) pending.reject({status: 403});
+    else pending.resolve(payload);
+    await render;
+    assert.equal(context.content.innerHTML, "new session");
+  }
+});
+
+async function uploadFixture() {
+  const {context, payload} = await renderProjectFiles("en");
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const messages = [];
+  let submit;
+  const button = {};
+  const controls = {
+    projectFileUploadForm: {addEventListener(type, fn) { submit = fn; }},
+    projectFileUploadInput: {files: [{name: "clip.mp4", type: "video/mp4"}]},
+    projectFileUploadButton: button,
+  };
+  context.el = id => controls[id];
+  context.setMessage = (_, message) => messages.push(message);
+  payload.upload_available = true;
+  context.api = (url, options) => {
+    calls.push(url);
+    return options?.method === "POST" ? pending.promise : payload;
+  };
+  await context.renderScopedProjectFiles("", "private");
+  calls.length = 0;
+  return {context, pending, calls, messages, button, submit: () => submit({preventDefault() {}})};
+}
+
+test("Upload completion never refreshes a different project or overrides a newer search", async () => {
+  for (const switchProject of [true, false]) {
+    const {context, pending, calls, submit} = await uploadFixture();
+    const upload = submit();
+    if (switchProject) context.state.project.project_id = "show-b";
+    else await context.renderScopedProjectFiles("", "updated");
+    const before = calls.slice();
+    pending.resolve({});
+    await upload;
+    assert.deepEqual(calls, before);
+  }
+});
+
+test("Upload suppresses duplicate submissions and ignores errors after sign-out", async () => {
+  const {context, pending, calls, messages, submit} = await uploadFixture();
+  const first = submit();
+  const second = submit();
+  context.state.user = null;
+  pending.reject(new Error("late failure"));
+  await Promise.all([first, second]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(messages, []);
+});
+
+test("Upload with uncertain committed effect does not invite a duplicate retry", async () => {
+  const {pending, button, messages, submit} = await uploadFixture();
+  const upload = submit();
+  pending.reject({payload: {effect_may_have_been_committed: true, retryable: false}});
+  await upload;
+  assert.equal(button.disabled, true);
+  assert.match(messages[0], /تحقق/);
+});
+
+test("Current successful upload refreshes the original filtered list once", async () => {
+  const {pending, calls, submit} = await uploadFixture();
+  const upload = submit();
+  pending.resolve({});
+  await upload;
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /q=private/);
 });

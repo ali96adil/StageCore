@@ -37,6 +37,7 @@ const scFileCopy = {
   chooseFile: { en: "Choose a file", "ar-IQ": "اختار ملف" },
   assetName: { en: "Workspace name (optional)", "ar-IQ": "اسم الملف داخل المشروع (اختياري)" },
   uploadLimit: { en: "Up to 1 GiB per file. Uploads stream into managed Vault storage.", "ar-IQ": "لحد 1 غيغابايت للملف. الرفع ينحفظ تدريجياً بخزن Vault المُدار." },
+  uploadUncertain: { en: "The upload may have been saved. Check the project files before uploading again.", "ar-IQ": "يمكن الملف انحفظ. تحقق من ملفات المشروع قبل رفعه مرة ثانية." },
   uploadFailed: { en: "The file could not be uploaded. Check access and available storage, then retry.", "ar-IQ": "تعذر رفع الملف. تحقق من الصلاحية ومساحة الخزن وجرب مرة ثانية." },
 };
 function scFileT(key) {
@@ -54,16 +55,30 @@ document.querySelector('#workspaceNav [data-page="cues"]')?.insertAdjacentElemen
 
 let scFilesProbeGeneration = 0;
 let scFilesRenderGeneration = 0;
-let scFilesCurrentSearch = "";
+let scFilesScope;
+
+function scFilesScopeFor(projectID) {
+  if (!scFilesScope || scFilesScope.projectID !== projectID ||
+      scFilesScope.user !== state.user || scFilesScope.csrf !== state.csrf) {
+    scFilesScope = {projectID, user: state.user, csrf: state.csrf, search: ""};
+  }
+  return scFilesScope;
+}
+
+function scFilesScopeIsCurrent(scope) {
+  return scope === scFilesScope && scope.user === state.user && scope.csrf === state.csrf &&
+    scope.projectID === state.project?.project_id;
+}
 
 async function scFilesUpdateForProject(projectID) {
+  const scope = scFilesScopeFor(projectID);
   const generation = ++scFilesProbeGeneration;
   scFilesNav.classList.add("hidden");
   if (!projectID || !state.user) return;
   try {
     // The endpoint returns 204 only for this live account's media.read grant.
     await api(`/api/v1/projects/${encodeURIComponent(projectID)}/files/availability`);
-    if (generation !== scFilesProbeGeneration || state.project?.project_id !== projectID || !state.user) return;
+    if (generation !== scFilesProbeGeneration || state.project?.project_id !== projectID || !scFilesScopeIsCurrent(scope)) return;
     scFilesNav.classList.remove("hidden");
   } catch (_) {
     // Includes 404 (feature disabled, Project absent or denied), 401 revoked,
@@ -71,18 +86,21 @@ async function scFilesUpdateForProject(projectID) {
   }
 }
 
-async function renderScopedProjectFiles(cursor = "", rawSearch = scFilesCurrentSearch) {
+async function renderScopedProjectFiles(cursor = "", rawSearch) {
   const generation = ++scFilesRenderGeneration;
-  const search = String(rawSearch).trim();
-  scFilesCurrentSearch = search;
   const projectID = state.project?.project_id;
-  if (!projectID) return;
+  const scope = scFilesScopeFor(projectID);
+  if (!projectID || !scope.user || state.page !== "files") return;
+  const current = () => generation === scFilesRenderGeneration &&
+    scFilesScopeIsCurrent(scope) && state.page === "files";
+  const search = String(rawSearch ?? scope.search).trim();
+  scope.search = search;
   try {
     const base = `/api/v1/projects/${encodeURIComponent(projectID)}/files`;
     const query = new URLSearchParams({page_size: "100", cursor});
     if (search) query.set("q", search);
     const payload = await api(`${base}?${query}`);
-    if (generation !== scFilesRenderGeneration || !state.project || state.project.project_id !== projectID || state.page !== "files") return;
+    if (!current()) return;
     const workspace = payload?.workspace;
     if (!payload?.scoped || workspace?.project_id !== projectID ||
         !Array.isArray(workspace.files)) throw new Error("Invalid scoped Project Files response");
@@ -151,7 +169,7 @@ async function renderScopedProjectFiles(cursor = "", rawSearch = scFilesCurrentS
       event.preventDefault();
       const file = el("projectFileUploadInput")?.files?.[0];
       const button = el("projectFileUploadButton");
-      if (!file || !button) return;
+      if (!current() || !file || !button || button.disabled) return;
       button.disabled = true;
       try {
         await api(base, {
@@ -163,26 +181,32 @@ async function renderScopedProjectFiles(cursor = "", rawSearch = scFilesCurrentS
           },
           body: file,
         });
-        await renderScopedProjectFiles("", search);
+        if (current()) await renderScopedProjectFiles("", search);
       } catch (error) {
+        if (!current()) return;
+        if (error.payload?.effect_may_have_been_committed && error.payload.retryable === false) {
+          setMessage(globalMessage, scFileT("uploadUncertain"), "error");
+          return;
+        }
         setMessage(globalMessage, errorMessage(error) || scFileT("uploadFailed"), "error");
         button.disabled = false;
       }
     });
     el("projectFileSearchForm")?.addEventListener("submit", (event) => {
       event.preventDefault();
-      renderScopedProjectFiles("", el("projectFileSearchInput")?.value || "");
+      if (current()) renderScopedProjectFiles("", el("projectFileSearchInput")?.value || "");
     });
-    el("clearProjectFileSearch")?.addEventListener("click", () => renderScopedProjectFiles("", ""));
+    el("clearProjectFileSearch")?.addEventListener("click", () => current() && renderScopedProjectFiles("", ""));
     el("nextScopedFiles")?.addEventListener("click", (event) => {
+      if (!current()) return;
       event.currentTarget.disabled = true;
       renderScopedProjectFiles(workspace.next_cursor, search);
     });
     el("refreshScopedFiles")?.addEventListener("click", () => {
-      renderScopedProjectFiles("", search).catch((err) => setMessage(globalMessage, errorMessage(err), "error"));
+      if (current()) renderScopedProjectFiles("", search);
     });
   } catch (error) {
-    if (generation !== scFilesRenderGeneration || state.project?.project_id !== projectID || state.page !== "files") return;
+    if (!current()) return;
     if (error.status === 404 || error.status === 403) {
       scFilesNav.classList.add("hidden");
     }

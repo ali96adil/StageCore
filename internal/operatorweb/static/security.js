@@ -23,6 +23,8 @@ function securityResultKind(result) {
 }
 
 async function securityLoad() {
+  const {user, csrf, page} = state;
+  const current = () => state.user === user && state.csrf === csrf && state.page === page;
   const [secrets, users, permissions, audit, pairing, companions] = await Promise.all([
     api("/api/v1/security/secrets"),
     api("/api/v1/security/users"),
@@ -31,10 +33,11 @@ async function securityLoad() {
     api("/api/v1/security/companions/pairing/pending"),
     api("/api/v1/security/companions"),
   ]);
+  if (!current()) return null;
   let projectAccess = null;
   try {
     const preview = await api("/api/v1/project-access/cutover-preview");
-    if (preview?.enforced === false) {
+    if (current() && preview?.enforced === false) {
       const projectList = await api("/api/v1/projects");
       projectAccess = { projects: projectList.projects || [], enforced: false };
     }
@@ -95,11 +98,23 @@ function securityProjectAccessLevelDescription(level) {
 }
 
 async function renderSecurity() {
+  if (state.page !== "security") return;
+  const {user, csrf} = state;
+  const generation = state.securityGeneration = (state.securityGeneration || 0) + 1;
+  const sameSession = () => state.user === user && state.csrf === csrf && state.user?.role === "OWNER";
+  const current = () => sameSession() && state.page === "security" && generation === state.securityGeneration;
   if (state.user?.role !== "OWNER") {
     content.innerHTML = `<div class="empty">OWNER authorization is required for Security administration.</div>`;
     return;
   }
-  const model = await securityLoad();
+  let model;
+  try {
+    model = await securityLoad();
+  } catch (error) {
+    if (current()) throw error;
+    return;
+  }
+  if (!current() || !model) return;
   const trustedCompanions = model.companions.filter((companion) => companion.trust_state === "TRUSTED");
   const historicalCompanions = model.companions.filter((companion) => companion.trust_state !== "TRUSTED");
   const projectAccessAvailable = model.projectAccess?.enforced === false;
@@ -261,9 +276,11 @@ async function renderSecurity() {
   el("renewSession").addEventListener("click", async () => {
     try {
       const renewed = await api("/api/v1/auth/renew", { method: "POST" });
+      if (!sameSession()) return;
       state.csrf = renewed.csrf_token;
       sessionStorage.setItem("stagecore_csrf", state.csrf);
       state.user = renewed.user;
+      if (state.page === "security") await renderSecurity();
       setMessage(globalMessage, "Local session renewed; the previous session credential is revoked.", "good");
     } catch (error) { securityError(error); }
   });
@@ -280,7 +297,7 @@ async function renderSecurity() {
     const targetKey = () => `${projectSelect.value}/${userSelect.value}`;
     const canSaveLoadedLevel = () => {
       const selectedUser = projectAccessUsers.find((user) => user.user_id === userSelect.value);
-      return loadedTarget === targetKey() && !!levelSelect.value && levelSelect.value !== "CUSTOM" &&
+      return current() && loadedTarget === targetKey() && !!levelSelect.value && levelSelect.value !== "CUSTOM" &&
         (!!selectedUser?.enabled || levelSelect.value === "NONE");
     };
     const resetLoadedAccess = () => {
@@ -298,6 +315,7 @@ async function renderSecurity() {
       saveButton.disabled = !canSaveLoadedLevel();
     });
     loadButton.addEventListener("click", async () => {
+      if (!current()) return;
       const projectID = projectSelect.value;
       const userID = userSelect.value;
       const requestedTarget = targetKey();
@@ -310,6 +328,7 @@ async function renderSecurity() {
       saveButton.disabled = true;
       try {
         const access = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/access/users/${encodeURIComponent(userID)}`);
+        if (!current()) return;
         if (access.enforced !== false || access.phase !== "PREPARED_NOT_ENFORCED") {
           throw new Error("The Project grant API did not confirm its not-enforced qualification state.");
         }
@@ -348,6 +367,7 @@ async function renderSecurity() {
         const result = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/access/users/${encodeURIComponent(userID)}`, {
           method: "PUT", json: { access_level: level },
         });
+        if (!current()) return;
         if (result.enforced !== false || result.phase !== "PREPARED_NOT_ENFORCED") {
           throw new Error("The Project grant API did not confirm its not-enforced qualification state.");
         }
@@ -359,6 +379,7 @@ async function renderSecurity() {
         }
         currentStatus.textContent = `Saved ${result.access_level}. PREPARED_NOT_ENFORCED. Fine-grained permissions: ${(result.permissions || []).join(", ") || "none"}.`;
       } catch (error) {
+        if (!current()) return;
         currentStatus.textContent = errorMessage(error);
         securityError(error);
       } finally {
