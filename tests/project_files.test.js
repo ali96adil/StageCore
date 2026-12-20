@@ -10,7 +10,7 @@ const source = fs.readFileSync("internal/operatorweb/static/project-files.js", "
 async function renderProjectFiles(language, search = "") {
   const nav = {
     dataset: {},
-    classList: {add() {}, remove() {}, contains() { return false; }},
+    classList: {hidden: true, add() { this.hidden = true; }, remove() { this.hidden = false; }, contains() { return this.hidden; }},
     addEventListener() {},
   };
   const languageSelect = {value: language, addEventListener() {}};
@@ -67,7 +67,7 @@ async function renderProjectFiles(language, search = "") {
     errorMessage: () => "error",
   };
   await vm.runInNewContext(`${source}\nrenderScopedProjectFiles("", ${JSON.stringify(search)});`, context);
-  return {html: content.innerHTML, requests, context, payload};
+  return {html: content.innerHTML, requests, context, payload, nav};
 }
 
 test("Project Files usage summary distinguishes total entries and logical Vault bytes in English", async () => {
@@ -188,4 +188,67 @@ test("Current successful upload refreshes the original filtered list once", asyn
   await upload;
   assert.equal(calls.length, 2);
   assert.match(calls[1], /q=private/);
+});
+
+test("A late availability success cannot reveal Files after a denied listing", async () => {
+  for (const status of [403, 404]) {
+    const {context, nav} = await renderProjectFiles("en");
+    const pending = Promise.withResolvers();
+    context.api = () => pending.promise;
+    const probe = context.scFilesUpdateForProject("show-a");
+    context.api = async () => { throw {status}; };
+    await context.renderScopedProjectFiles();
+    pending.resolve();
+    await probe;
+    assert.equal(nav.classList.contains("hidden"), true);
+    context.api = async () => {};
+    await context.scFilesUpdateForProject("show-a");
+    assert.equal(nav.classList.contains("hidden"), false);
+  }
+});
+
+test("Files clears the previous listing immediately on scope changes, even without a new response", async () => {
+  for (const change of [
+    s => { s.project.project_id = "show-b"; },
+    s => { s.user = null; },
+    s => { s.csrf = "next"; },
+  ]) {
+    const {context} = await renderProjectFiles("en", "private");
+    change(context.state);
+    const pending = Promise.withResolvers();
+    context.api = () => pending.promise;
+    const render = context.renderScopedProjectFiles();
+    assert.doesNotMatch(context.content.innerHTML, /Opening audio|private/);
+    pending.resolve(null);
+    await render;
+  }
+});
+
+test("Denied availability clears displayed files and invalidates a pending listing", async () => {
+  for (const status of [403, 404]) {
+    const {context, payload} = await renderProjectFiles("en", "private");
+    const pending = Promise.withResolvers();
+    context.api = () => pending.promise;
+    const listing = context.renderScopedProjectFiles();
+    context.api = async () => { throw {status}; };
+    await context.scFilesUpdateForProject("show-a");
+    assert.doesNotMatch(context.content.innerHTML, /Opening audio|private/);
+    pending.resolve(payload);
+    await listing;
+    assert.doesNotMatch(context.content.innerHTML, /Opening audio|private/);
+  }
+});
+
+test("A stale availability denial leaves a different project's Files intact", async () => {
+  const {context, payload} = await renderProjectFiles("en");
+  const pending = Promise.withResolvers();
+  context.api = () => pending.promise;
+  const probe = context.scFilesUpdateForProject("show-a");
+  context.state.project.project_id = payload.workspace.project_id = "show-b";
+  payload.workspace.project_name = "New project";
+  context.api = async () => payload;
+  await context.renderScopedProjectFiles();
+  pending.reject({status: 403});
+  await probe;
+  assert.match(context.content.innerHTML, /New project/);
 });

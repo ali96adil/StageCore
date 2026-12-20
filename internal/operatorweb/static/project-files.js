@@ -60,6 +60,8 @@ let scFilesScope;
 function scFilesScopeFor(projectID) {
   if (!scFilesScope || scFilesScope.projectID !== projectID ||
       scFilesScope.user !== state.user || scFilesScope.csrf !== state.csrf) {
+    if (state.page === "files") content.innerHTML = "";
+    scFilesNav.classList.add("hidden");
     scFilesScope = {projectID, user: state.user, csrf: state.csrf, search: ""};
   }
   return scFilesScope;
@@ -80,7 +82,14 @@ async function scFilesUpdateForProject(projectID) {
     await api(`/api/v1/projects/${encodeURIComponent(projectID)}/files/availability`);
     if (generation !== scFilesProbeGeneration || state.project?.project_id !== projectID || !scFilesScopeIsCurrent(scope)) return;
     scFilesNav.classList.remove("hidden");
-  } catch (_) {
+  } catch (error) {
+    if (generation !== scFilesProbeGeneration || !scFilesScopeIsCurrent(scope)) return;
+    if (error?.status === 403 || error?.status === 404) {
+      // Discard any listing still in flight when read access is denied.
+      ++scFilesRenderGeneration;
+      scope.search = "";
+      if (state.page === "files") showScopedFilesUnavailable();
+    }
     // Includes 404 (feature disabled, Project absent or denied), 401 revoked,
     // and transport failure: fail closed, without exposing Project metadata.
   }
@@ -208,10 +217,17 @@ async function renderScopedProjectFiles(cursor = "", rawSearch) {
   } catch (error) {
     if (!current()) return;
     if (error.status === 404 || error.status === 403) {
+      // An older availability response must not restore denied navigation.
+      ++scFilesProbeGeneration;
+      scope.search = "";
       scFilesNav.classList.add("hidden");
     }
-    content.innerHTML = `<section class="card"><p class="muted">${esc(error.payload?.error_code === "PROJECT_FILES_PAGINATION_REQUIRED" ? scFileT("pagination") : scFileT("unavailable"))}</p></section>`;
+    showScopedFilesUnavailable(error.payload?.error_code === "PROJECT_FILES_PAGINATION_REQUIRED");
   }
+}
+
+function showScopedFilesUnavailable(pagination = false) {
+  content.innerHTML = `<section class="card"><p class="muted">${esc(scFileT(pagination ? "pagination" : "unavailable"))}</p></section>`;
 }
 
 scFilesNav.addEventListener("click", () => {
