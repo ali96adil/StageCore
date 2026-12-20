@@ -11,6 +11,7 @@ import (
 	"github.com/ali96adil/StageCore/internal/projectaccess"
 	"github.com/ali96adil/StageCore/internal/store"
 	"github.com/ali96adil/StageCore/internal/userauth"
+	"github.com/ali96adil/StageCore/internal/vault"
 )
 
 func TestScopedProjectFilesIsOptInAndNeverFallsBackToGlobalProjectRole(t *testing.T) {
@@ -179,6 +180,8 @@ func TestScopedProjectFilesRechecksGrantAtResponseDelivery(t *testing.T) {
 	for _, route := range []struct{ name, suffix string }{
 		{name: "files", suffix: "/files"},
 		{name: "files search", suffix: "/files?q=private"},
+		{name: "invalid page size", suffix: "/files?page_size=101"},
+		{name: "invalid cursor", suffix: "/files?cursor=!"},
 		{name: "availability", suffix: "/files/availability"},
 	} {
 		for _, boundary := range []struct {
@@ -232,7 +235,7 @@ func TestScopedProjectFilesRechecksGrantAtResponseDelivery(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := access.SetPermissions(ctx, owner.Session.User.ID, operator.ID, project.ID,
-					[]projectaccess.Permission{projectaccess.ProjectView, projectaccess.MediaRead}); err != nil {
+					[]projectaccess.Permission{projectaccess.ProjectView, projectaccess.MediaRead, projectaccess.MediaUpload}); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := projects.RegisterManagedMedia(ctx, store.RegisterManagedMediaParams{
@@ -242,19 +245,31 @@ func TestScopedProjectFilesRechecksGrantAtResponseDelivery(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
+				called := false
 				hooks := scopedProjectFilesReadHooks{BeforeResponse: func(_ string) {
+					called = true
 					boundary.revoke(t, h, ctx, access, owner.Session, operator, project.ID)
 				}}
-				handler := New(WithUserAuth(h.auth, h.hub), withScopedProjectFilesRead(h.auth, access, hooks)).Handler()
+				objects, err := vault.Open(t.TempDir(), projects)
+				if err != nil {
+					t.Fatal(err)
+				}
+				handler := New(WithUserAuth(h.auth, h.hub),
+					withScopedProjectFilesRead(h.auth, access, hooks),
+					WithScopedProjectMediaUpload(h.auth, access, projects, objects),
+				).Handler()
 				req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+project.ID+route.suffix, nil)
 				req.RemoteAddr = "127.0.0.1:42001"
 				req.AddCookie(&http.Cookie{Name: browserSessionCookie, Value: operatorLogin.Token})
 				response := httptest.NewRecorder()
 				handler.ServeHTTP(response, req)
+				if !called || !strings.Contains(response.Header().Get("Cache-Control"), "no-store") {
+					t.Fatalf("missing delivery check or no-store header for %s", route.name)
+				}
 				if response.Code != boundary.statusCode || strings.Contains(response.Body.String(), project.ID) || strings.Contains(response.Body.String(), project.Name) {
 					t.Fatalf("%s workspace result escaped after %s: HTTP %d %s", route.name, boundary.name, response.Code, response.Body.String())
 				}
-				for _, privateValue := range []string{"private media", "private.wav", `"entry_count":1`, `"match_count":1`, `"logical_bytes":2147483648`} {
+				for _, privateValue := range []string{"private media", "private.wav", "PROJECT_FILES_CURSOR_INVALID", "upload_available", `"entry_count":1`, `"match_count":1`, `"logical_bytes":2147483648`} {
 					if strings.Contains(response.Body.String(), privateValue) {
 						t.Fatalf("%s exposed %q after %s: HTTP %d %s", route.name, privateValue, boundary.name, response.Code, response.Body.String())
 					}

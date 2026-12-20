@@ -75,6 +75,17 @@ func withScopedProjectFilesRead(auth *userauth.Service, access *projectaccess.Se
 				} else {
 					workspace, err = access.ListScopedProjectFiles(r.Context(), session.User.ID, projectID)
 				}
+				// Finish optional capability lookups before the final read check.
+				// Fence errors too: pagination and cursor results describe the
+				// workspace even when no file rows are returned.
+				uploadAvailable := err == nil && s.projectMediaUpload &&
+					access.Check(r.Context(), session.User.ID, projectID, projectaccess.MediaUpload) == nil
+				if hooks.BeforeResponse != nil {
+					hooks.BeforeResponse("files")
+				}
+				if !recheckScopedProjectFilesRead(w, r, auth, access, session, token) {
+					return
+				}
 				switch {
 				case errors.Is(err, projectaccess.ErrInvalid):
 					writeJSON(w, http.StatusBadRequest, map[string]any{"error_code": "PROJECT_FILES_CURSOR_INVALID"})
@@ -88,22 +99,6 @@ func withScopedProjectFilesRead(auth *userauth.Service, access *projectaccess.Se
 				case err != nil:
 					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error_code": "PROJECT_FILES_UNAVAILABLE"})
 					return
-				}
-				current, err := auth.ValidatePassive(r.Context(), token)
-				if err != nil || current.ID != session.ID || current.User.ID != session.User.ID {
-					writeJSON(w, http.StatusUnauthorized, map[string]any{"error_code": "SESSION_INVALID"})
-					return
-				}
-				if hooks.BeforeResponse != nil {
-					hooks.BeforeResponse("files")
-				}
-				if !recheckScopedProjectFilesRead(w, r, auth, access, session, token) {
-					return
-				}
-				w.Header().Set("Cache-Control", "no-store")
-				uploadAvailable := false
-				if s.projectMediaUpload && access.Check(r.Context(), session.User.ID, projectID, projectaccess.MediaUpload) == nil {
-					uploadAvailable = true
 				}
 				writeJSON(w, http.StatusOK, map[string]any{
 					"workspace":          workspace,
