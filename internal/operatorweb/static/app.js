@@ -551,13 +551,20 @@ async function loadCues(projectID = state.project?.project_id) {
   return api(`/api/v1/projects/${encodeURIComponent(projectID || "")}/cues`);
 }
 
-const cueListFilterStoragePrefix = "stagecore.cue-list.filters.v1:";
+const cueListFilterStoragePrefix = "stagecore.cue-list.filters.v2:";
 const cueListActionTypes = ["lighting", "midi", "osc", "tablet", "laser", "visual", "other"];
+
+function cueListFilterKey(projectID) {
+  const userID = state.user?.user_id;
+  return userID && projectID ? cueListFilterStoragePrefix + JSON.stringify([userID, projectID]) : null;
+}
 
 function readCueListFilters(projectID) {
   const defaults = { query: "", type: "all", enabled: "all", linked: "all" };
   try {
-    const saved = JSON.parse(localStorage.getItem(cueListFilterStoragePrefix + projectID) || "{}");
+    const key = cueListFilterKey(projectID);
+    if (!key) return defaults;
+    const saved = JSON.parse(localStorage.getItem(key) || "{}");
     return {
       query: typeof saved.query === "string" ? saved.query.slice(0, 200) : defaults.query,
       type: ["all", "mixed", ...cueListActionTypes].includes(saved.type) ? saved.type : defaults.type,
@@ -570,7 +577,9 @@ function readCueListFilters(projectID) {
 }
 
 function saveCueListFilters(projectID, filters) {
-  try { localStorage.setItem(cueListFilterStoragePrefix + projectID, JSON.stringify(filters)); }
+  const key = cueListFilterKey(projectID);
+  if (!key) return;
+  try { localStorage.setItem(key, JSON.stringify(filters)); }
   catch (_) { /* Filtering remains usable if local storage is unavailable. */ }
 }
 
@@ -586,29 +595,47 @@ function cueCapabilityType(capability) {
   return "other";
 }
 
-function cueSearchRecord(cue, cuesByID, parents) {
+// Cache only each Cue's own terms for the current render. Reachability and
+// cycle detection remain local to each root, including shared descendants.
+function cueSearchRecord(cue, cuesByID, parents, indexCache = new Map()) {
   const visited = new Set();
   const actionTypes = new Set();
   const terms = [];
   const visit = (item) => {
     if (!item || visited.has(item.cue_id)) return;
     visited.add(item.cue_id);
-    terms.push(item.order_index, item.cue_id, item.display_label, item.name, item.notes_summary,
-      JSON.stringify(item.execution_policy || {}));
-    (item.actions || []).forEach((action) => {
-      actionTypes.add(cueCapabilityType(action.capability_key));
-      terms.push(action.action_id, action.target_ref, action.capability_key,
-        JSON.stringify(action.parameters || {}), action.execution_mode);
-    });
-    cueLinkedIDs(item).forEach((childID) => visit(cuesByID.get(childID)));
+    let entry = indexCache.get(item);
+    if (!entry) {
+      entry = cueSearchEntry(item);
+      indexCache.set(item, entry);
+    }
+    terms.push(entry.text);
+    for (const type of entry.types) actionTypes.add(type);
+    entry.links.forEach((childID) => visit(cuesByID.get(childID)));
   };
   visit(cue);
   const sortedTypes = [...actionTypes].sort();
   return {
-    search: normalizeCueSearch(terms.filter((value) => value !== null && value !== undefined).join(" ")),
+    search: normalizeCueSearch(terms.join(" ")),
     actionTypes: sortedTypes.join(","),
     mixed: sortedTypes.length > 1 || String(cue.cue_type || "").toUpperCase() === "MIXED",
-    linked: cueLinkedIDs(cue).length > 0 || parents.has(cue.cue_id),
+    linked: indexCache.get(cue).links.length > 0 || parents.has(cue.cue_id),
+  };
+}
+
+function cueSearchEntry(item) {
+  const types = new Set();
+  const terms = [item.order_index, item.cue_id, item.display_label, item.name, item.notes_summary,
+    JSON.stringify(item.execution_policy || {})];
+  (item.actions || []).forEach((action) => {
+    types.add(cueCapabilityType(action.capability_key));
+    terms.push(action.action_id, action.target_ref, action.capability_key,
+      JSON.stringify(action.parameters || {}), action.execution_mode);
+  });
+  return {
+    text: terms.filter((value) => value !== null && value !== undefined).join(" "),
+    types,
+    links: cueLinkedIDs(item),
   };
 }
 
@@ -670,6 +697,7 @@ async function renderCues(message = "", messageKind = "success") {
   const cueMessageKind = ["success", "warn", "error"].includes(messageKind) ? messageKind : "success";
   const cueParents = cueParentMap();
   const cuesByID = new Map(state.cues.map((cue) => [cue.cue_id, cue]));
+  const searchIndex = new Map();
   const cueFilters = readCueListFilters(state.project.project_id);
 
   content.innerHTML = `
@@ -726,7 +754,7 @@ async function renderCues(message = "", messageKind = "success") {
         <thead role="rowgroup"><tr role="row"><th role="columnheader">Order</th><th role="columnheader">Label</th><th role="columnheader">Name</th><th role="columnheader">Group</th><th role="columnheader">State</th><th role="columnheader">Actions</th><th role="columnheader">Controls</th></tr></thead>
         <tbody role="rowgroup">
           ${state.cues.length ? state.cues.map((cue, index) => {
-            const record = cueSearchRecord(cue, cuesByID, cueParents);
+            const record = cueSearchRecord(cue, cuesByID, cueParents, searchIndex);
             return `
             <tr role="row" class="${cueRelationshipClass(cue, cueParents)}" data-cue-id="${esc(cue.cue_id)}" data-search="${esc(record.search)}" data-action-types="${esc(record.actionTypes)}" data-mixed="${record.mixed}" data-enabled="${cue.enabled}" data-linked="${record.linked}">
               <td role="cell" data-label="Order">${esc(cue.order_index)}</td>

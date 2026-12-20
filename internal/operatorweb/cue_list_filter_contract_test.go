@@ -11,12 +11,14 @@ func TestCueListSearchAndFiltersStayViewOnlyAndProjectScoped(t *testing.T) {
 	localization := string(mustReadOperatorContractFile(t, "static/localization.js"))
 
 	for _, marker := range []string{
-		`const cueListFilterStoragePrefix = "stagecore.cue-list.filters.v1:"`,
-		`localStorage.getItem(cueListFilterStoragePrefix + projectID)`,
-		`localStorage.setItem(cueListFilterStoragePrefix + projectID`,
+		`const cueListFilterStoragePrefix = "stagecore.cue-list.filters.v2:"`,
+		`JSON.stringify([userID, projectID])`,
+		`localStorage.getItem(key)`,
+		`localStorage.setItem(key, JSON.stringify(filters))`,
 		`function normalizeCueSearch(value)`,
 		`item.display_label, item.name, item.notes_summary`,
-		`cueLinkedIDs(item).forEach((childID) => visit(cuesByID.get(childID)))`,
+		`links: cueLinkedIDs(item)`,
+		`entry.links.forEach((childID) => visit(cuesByID.get(childID)))`,
 		`sortedTypes.length > 1`,
 		`function applyCueListFilters()`,
 		`row.hidden = !matches`,

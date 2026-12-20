@@ -46,15 +46,16 @@ function makeView(cues, projectID = "show-a") {
     setItem: (key, value) => values.set(key, value),
   };
   const context = {
-    state: { project: { project_id: projectID } },
+    state: { user: {user_id: "alice"}, project: { project_id: projectID } },
     localStorage: storage,
     content: { querySelectorAll: () => rows },
     el: (id) => controls[id] || null,
   };
   const runtime = vm.createContext(context);
   vm.runInContext(cueHelpers + filterSource, runtime);
+  const indexCache = new Map();
   rows.forEach((row, index) => {
-    Object.assign(row.dataset, runtime.cueSearchRecord(cues[index], cueMap, parents));
+    Object.assign(row.dataset, runtime.cueSearchRecord(cues[index], cueMap, parents, indexCache));
     row.dataset.mixed = String(row.dataset.mixed);
     row.dataset.linked = String(row.dataset.linked);
   });
@@ -114,10 +115,13 @@ test("saved filters are isolated by Project and malformed storage fails open", (
   const view = makeView(cues);
   view.controls.cueListSearch.value = "opening";
   view.context.applyCueListFilters();
-  assert.equal(view.values.get("stagecore.cue-list.filters.v1:show-a").includes("opening"), true);
+  assert.equal(view.context.readCueListFilters("show-a").query, "opening");
+  view.context.state.user = {user_id: "bob"};
+  assert.equal(view.context.readCueListFilters("show-a").query, "");
+  view.context.state.user = {user_id: "alice"};
   view.context.state.project.project_id = "show-b";
   assert.equal(view.context.readCueListFilters("show-b").query, "");
-  view.values.set("stagecore.cue-list.filters.v1:broken", "{");
+  view.values.set(view.context.cueListFilterKey("broken"), "{");
   assert.equal(view.context.readCueListFilters("broken").type, "all");
 });
 
@@ -147,4 +151,27 @@ test("large linked Mixed-Cue lists remain searchable without changing sequence o
   assert.equal(view.rows.filter((row) => !row.hidden).length, 120);
   assert.deepEqual(view.rows.map((row) => row.dataset.cueId), sequence);
   assert.equal(large.reduce((count, cue) => count + cue.actions.length, 0), 240);
+});
+
+test("Unattributed and pre-upgrade shared searches are never restored", () => {
+  const view = makeView(cues);
+  view.values.set("stagecore.cue-list.filters.v1:show-a", JSON.stringify({query: "private"}));
+  assert.equal(view.context.readCueListFilters("show-a").query, "");
+  view.context.state.user = null;
+  const before = view.values.size;
+  view.context.saveCueListFilters("show-a", {query: "unbound"});
+  assert.equal(view.values.size, before);
+  assert.equal(view.context.readCueListFilters("show-a").query, "");
+});
+
+test("Shared children are indexed once per view and cycles stay bounded", () => {
+  let reads = 0;
+  const child = {...cues[1], execution_policy: {linked_cue_ids: ["parent"]},
+    get notes_summary() { reads++; return "shared-token"; }};
+  const view = makeView([cues[0], child, {...cues[0], cue_id: "another"}]);
+  assert.equal(reads, 1);
+  assert.ok(view.rows.every(row => row.dataset.search.includes("shared-token")));
+  const refreshed = makeView([cues[0], {...child, notes_summary: "corrected"}]);
+  assert.match(refreshed.rows[0].dataset.search, /corrected/);
+  assert.doesNotMatch(refreshed.rows[0].dataset.search, /shared-token/);
 });
