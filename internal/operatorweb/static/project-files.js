@@ -174,12 +174,16 @@ async function renderScopedProjectFiles(cursor = "", rawSearch) {
         ${table}
         ${workspace.next_cursor ? `<button id="nextScopedFiles" class="button" type="button">${esc(scFileT("next"))}</button>` : ""}
       </section>`;
+    // The form is replaced on every search, while the POST can still be running.
+    const button = el("projectFileUploadButton");
+    if (button) button.disabled = !!scope.uploading;
     el("projectFileUploadForm")?.addEventListener("submit", async (event) => {
       event.preventDefault();
       const file = el("projectFileUploadInput")?.files?.[0];
-      const button = el("projectFileUploadButton");
-      if (!current() || !file || !button || button.disabled) return;
+      if (!current() || !file || !button || button.disabled || scope.uploading) return;
+      scope.uploading = true;
       button.disabled = true;
+      let failure;
       try {
         await api(base, {
           method: "POST",
@@ -190,15 +194,27 @@ async function renderScopedProjectFiles(cursor = "", rawSearch) {
           },
           body: file,
         });
-        if (current()) await renderScopedProjectFiles("", search);
       } catch (error) {
-        if (!current()) return;
-        if (error.payload?.effect_may_have_been_committed && error.payload.retryable === false) {
-          setMessage(globalMessage, scFileT("uploadUncertain"), "error");
-          return;
-        }
-        setMessage(globalMessage, errorMessage(error) || scFileT("uploadFailed"), "error");
-        button.disabled = false;
+        failure = error;
+      } finally {
+        scope.uploading = false;
+      }
+      if (!scFilesScopeIsCurrent(scope) || state.page !== "files") return;
+      const uncertain = failure && (!failure.status || failure.payload?.effect_may_have_been_committed === true);
+      const denied = failure?.status === 403 || failure?.status === 404;
+      if (failure && (current() || uncertain || denied)) {
+        setMessage(globalMessage, uncertain ? scFileT("uploadUncertain") :
+          errorMessage(failure) || scFileT("uploadFailed"), "error");
+      }
+      if (denied) {
+        // Upload and read grants are independent. Recheck the latest search with a GET.
+        content.innerHTML = "";
+        await renderScopedProjectFiles();
+      } else if (!failure && current()) {
+        await renderScopedProjectFiles("", search);
+      } else if (!uncertain) {
+        const activeButton = el("projectFileUploadButton");
+        if (activeButton) activeButton.disabled = false;
       }
     });
     el("projectFileSearchForm")?.addEventListener("submit", (event) => {

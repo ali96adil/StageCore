@@ -145,7 +145,7 @@ async function uploadFixture() {
   };
   await context.renderScopedProjectFiles("", "private");
   calls.length = 0;
-  return {context, pending, calls, messages, button, submit: () => submit({preventDefault() {}})};
+  return {context, pending, calls, messages, button, controls, payload, submit: () => submit({preventDefault() {}})};
 }
 
 test("Upload completion never refreshes a different project or overrides a newer search", async () => {
@@ -251,4 +251,87 @@ test("A stale availability denial leaves a different project's Files intact", as
   pending.reject({status: 403});
   await probe;
   assert.match(context.content.innerHTML, /New project/);
+});
+
+test("Searching during an upload cannot start a second POST from the replacement form", async () => {
+  const {context, controls, submit, calls, pending} = await uploadFixture();
+  const upload = submit();
+  const replacement = controls.projectFileUploadButton = {disabled: false};
+  await context.renderScopedProjectFiles("", "updated");
+  const duplicate = submit();
+  assert.equal(replacement.disabled, true);
+  assert.equal(calls.length, 2);
+  pending.resolve({});
+  await Promise.all([upload, duplicate]);
+  assert.equal(replacement.disabled, false);
+  assert.match(context.content.innerHTML, /value="updated"/);
+});
+
+test("A lost upload response requires checking files before another submission", async () => {
+  const {pending, button, messages, submit, calls} = await uploadFixture();
+  const upload = submit();
+  pending.reject(new TypeError("Failed to fetch"));
+  await upload;
+  await submit();
+  assert.equal(calls.length, 1);
+  assert.equal(button.disabled, true);
+  assert.match(messages[0], /تحقق/);
+});
+
+test("Denied uploads clear old content and recheck read access without resending the file", async () => {
+  for (const status of [403, 404]) {
+    const {context, pending, submit, payload, calls} = await uploadFixture();
+    const upload = submit();
+    const listing = Promise.withResolvers();
+    context.api = (url, options) => {
+      calls.push([url, options?.method]);
+      return listing.promise;
+    };
+    pending.reject({status});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.doesNotMatch(context.content.innerHTML, /Opening audio|projectFileUploadForm/);
+    assert.equal(calls.length, 2);
+    assert.match(calls[1][0], /files\?.*q=private/);
+    assert.equal(calls[1][1], undefined);
+    payload.upload_available = false;
+    if (status === 403) listing.resolve(payload);
+    else listing.reject({status: 404});
+    await upload;
+    assert.equal(context.content.innerHTML.includes("Opening audio"), status === 403);
+    assert.doesNotMatch(context.content.innerHTML, /projectFileUploadForm/);
+  }
+});
+
+test("An invalid file can be corrected without refreshing the listing", async () => {
+  const {pending, button, submit, calls} = await uploadFixture();
+  const upload = submit();
+  pending.reject({status: 415});
+  await upload;
+  assert.equal(button.disabled, false);
+  assert.equal(calls.length, 1);
+});
+
+test("Revocation after registration warns and rechecks the latest search only", async () => {
+  const {context, pending, submit, payload, calls, messages} = await uploadFixture();
+  const upload = submit();
+  await context.renderScopedProjectFiles("", "updated");
+  payload.upload_available = false;
+  pending.reject({status: 403, payload: {effect_may_have_been_committed: true, retryable: false}});
+  await upload;
+  assert.match(messages[0], /تحقق/);
+  assert.equal(calls.length, 3);
+  assert.match(calls.at(-1), /q=updated/);
+  assert.doesNotMatch(context.content.innerHTML, /projectFileUploadForm/);
+});
+
+test("An upload denial in the old session cannot refresh or message the new session", async () => {
+  const {context, pending, submit, calls, messages} = await uploadFixture();
+  const upload = submit();
+  context.state.csrf = "another-session";
+  context.content.innerHTML = "new session";
+  pending.reject({status: 403});
+  await upload;
+  assert.equal(calls.length, 1);
+  assert.deepEqual(messages, []);
+  assert.equal(context.content.innerHTML, "new session");
 });
