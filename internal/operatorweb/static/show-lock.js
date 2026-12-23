@@ -6,9 +6,12 @@ const stagecoreBaseRenderConfiguration = renderConfiguration;
 const stagecoreBaseRenderCues = renderCues;
 
 async function stagecoreLoadShowConfigurationLock() {
+  const current = captureOperatorView();
+  const request = state.lockRequest = {};
   const payload = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/configuration/lock`);
-  state.showConfigurationLock = payload.show_configuration_lock || { locked: false };
-  return state.showConfigurationLock;
+  const lock = payload.show_configuration_lock || { locked: false };
+  if (current() && request === state.lockRequest) state.showConfigurationLock = lock;
+  return lock;
 }
 
 function stagecoreShowConfigurationLockBanner(lock) {
@@ -29,6 +32,7 @@ loadConfiguration = async function stagecoreLoadConfigurationWithShowLock() {
     stagecoreBaseLoadConfiguration(),
     stagecoreLoadShowConfigurationLock(),
   ]);
+  if (!model) return null;
   model.show_configuration_lock = lock;
   return model;
 };
@@ -38,13 +42,22 @@ configurationEditable = function stagecoreConfigurationEditableWithShowLock() {
 };
 
 renderConfiguration = async function stagecoreRenderConfigurationWithShowLock() {
+  const current = captureOperatorView("configuration");
   await stagecoreBaseRenderConfiguration();
+  if (!current()) return;
   stagecoreShowConfigurationLockBanner(state.showConfigurationLock);
 };
 
-renderCues = async function stagecoreRenderCuesWithShowLock(message = "") {
+renderCues = async function stagecoreRenderCuesWithShowLock(...args) {
+  const view = captureOperatorView("cues");
+  if (!view()) return;
+  const request = state.cueLockRequest = {};
+  const current = () => view() && request === state.cueLockRequest;
+  ++state.cueRenderGeneration;
   const lock = await stagecoreLoadShowConfigurationLock();
-  await stagecoreBaseRenderCues(message);
+  if (!current()) return;
+  await stagecoreBaseRenderCues(...args);
+  if (!current()) return;
   if (!lock.locked) return;
   el("createCueButton")?.remove();
   el("publishButton")?.remove();

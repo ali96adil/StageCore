@@ -203,7 +203,7 @@ function renderPreflightReport(report, isCurrent) {
 }
 
 async function renderPreflight() {
-  const user = state.user;
+  const {user, csrf, navigation} = state;
   const projectID = state.project?.project_id || "";
   const generation = state.preflightRenderGeneration = (state.preflightRenderGeneration || 0) + 1;
   const cached = state.runtimePreflightProjectID === projectID && state.runtimePreflightUser === user
@@ -215,14 +215,14 @@ async function renderPreflight() {
   try { report = await loadPreflight(projectID); }
   catch (error) {
     if (state.preflightRenderGeneration === generation && state.page === "preflight" &&
-        state.user === user && state.project?.project_id === projectID) {
+        state.user === user && state.csrf === csrf && state.navigation === navigation && state.project?.project_id === projectID) {
       const status = el("preflightRefreshStatus");
       if (status) status.textContent = "Live check failed. The last completed report remains stale; do not use it to decide whether SHOW can start.";
     }
     throw error;
   }
   if (state.preflightRenderGeneration !== generation || state.page !== "preflight" ||
-      state.user !== user || state.project?.project_id !== projectID) return;
+      state.user !== user || state.csrf !== csrf || state.navigation !== navigation || state.project?.project_id !== projectID) return;
   renderPreflightReport(report, true);
 }
 
@@ -232,27 +232,27 @@ navigate = async function stagecoreNavigate(page) {
   setPage(page);
   setMessage(globalMessage, "");
   renderPageLoading(page);
-  const user = state.user;
+  const {user, csrf, navigation} = state;
   const projectID = state.project.project_id;
   try { await renderPreflight(); }
   catch (error) {
-    if (state.page === "preflight" && state.user === user && state.project?.project_id === projectID) {
+    if (state.page === "preflight" && state.user === user && state.csrf === csrf && state.navigation === navigation && state.project?.project_id === projectID) {
       setMessage(globalMessage, errorMessage(error), "error");
     }
   }
 };
 
 renderDashboard = async function stagecoreDashboard() {
-  const user = state.user;
+  const {user, csrf, navigation} = state;
   const projectID = state.project?.project_id || "";
   const generation = (state.dashboardRenderGeneration || 0) + 1;
   await stagecoreDashboardBase();
   if (!projectID || state.dashboardRenderGeneration !== generation || state.page !== "dashboard" ||
-      state.user !== user || state.project?.project_id !== projectID) return;
+      state.user !== user || state.csrf !== csrf || state.navigation !== navigation || state.project?.project_id !== projectID) return;
   try {
     const report = await loadPreflight(projectID);
     if (state.dashboardRenderGeneration !== generation || state.page !== "dashboard" ||
-        state.user !== user || state.project?.project_id !== projectID) return;
+        state.user !== user || state.csrf !== csrf || state.navigation !== navigation || state.project?.project_id !== projectID) return;
     const summary = document.createElement("section");
     summary.className = "card";
     summary.style.marginTop = "16px";
@@ -267,7 +267,7 @@ renderDashboard = async function stagecoreDashboard() {
     el("dashboardPreflight").addEventListener("click", () => navigate("preflight"));
   } catch (error) {
     if (state.dashboardRenderGeneration !== generation || state.page !== "dashboard" ||
-        state.user !== user || state.project?.project_id !== projectID) return;
+        state.user !== user || state.csrf !== csrf || state.navigation !== navigation || state.project?.project_id !== projectID) return;
     const summary = document.createElement("section");
     summary.className = "card";
     summary.style.marginTop = "16px";

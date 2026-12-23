@@ -1704,6 +1704,8 @@
   };
 
   async function moveCueToPosition(cue) {
+    const current = captureOperatorView("cues");
+    if (!current()) return;
     if (!cue || !(state.cues || []).length) return;
     const ordered = state.cues || [];
     const sourceIndex = ordered.findIndex((item) => item.cue_id === cue.cue_id);
@@ -1731,9 +1733,10 @@
         method: "POST",
         json: { cue_ids: moved.map((entry) => entry.cue_id) },
       });
+      if (!current()) return;
       await renderCues(tr("تم تحديث ترتيب الكيوهات في المسودة.", "Draft Cue order updated."));
     } catch (error) {
-      setMessage(globalMessage, errorMessage(error), error?.status === 409 ? "warn" : "error");
+      if (current()) setMessage(globalMessage, errorMessage(error), error?.status === 409 ? "warn" : "error");
     }
   }
 
@@ -1980,6 +1983,7 @@
   }
 
   function cueInspector(cue, cues, projectID, findings) {
+    const viewCurrent = captureOperatorView("cues");
     const details = document.createElement("details");
     const title = document.createElement("summary");
     title.textContent = tr("فاحص الكيو · تشغيل جاف", "Cue Inspector · Dry-run");
@@ -2159,12 +2163,12 @@
       result.setAttribute("role", "status");
       details.append(result);
       button.addEventListener("click", async () => {
-        if (state.project?.project_id !== projectID) return;
+        if (!viewCurrent() || state.project?.project_id !== projectID) return;
         button.disabled = true;
         result.textContent = tr("جاري فحص الجاهزية…", "Checking readiness…");
         try {
           const report = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/preflight`);
-          if (!result.isConnected || state.project?.project_id !== projectID) return;
+          if (!viewCurrent() || !result.isConnected || state.project?.project_id !== projectID) return;
           result.replaceChildren();
           line(result, "strong", tr("النسخة المنشورة ", "Published snapshot ") +
             [report.snapshot_version, report.runtime_snapshot_id, report.status].filter(Boolean).join(" · "));
@@ -2176,7 +2180,7 @@
           }
           if (list.childElementCount) result.append(list);
         } catch (error) {
-          if (result.isConnected && state.project?.project_id === projectID) result.textContent = errorMessage(error);
+          if (viewCurrent() && result.isConnected && state.project?.project_id === projectID) result.textContent = errorMessage(error);
         } finally {
           if (button.isConnected) button.disabled = false;
         }
@@ -2227,7 +2231,7 @@
         const revisionID = state.currentRevision?.revision_id;
 
         editButton.addEventListener("click", () => {
-          if (state.project?.project_id !== projectID || state.currentRevision?.status !== "DRAFT" || !canEdit()) return;
+          if (!viewCurrent() || state.project?.project_id !== projectID || state.currentRevision?.status !== "DRAFT" || !canEdit()) return;
           editButton.hidden = true;
           form.hidden = false;
           labelInput.focus();
@@ -2243,7 +2247,8 @@
         });
         form.addEventListener("submit", async (event) => {
           event.preventDefault();
-          if (state.project?.project_id !== projectID || state.currentRevision?.revision_id !== revisionID ||
+          if (saveButton.disabled) return;
+          if (!viewCurrent() || state.project?.project_id !== projectID || state.currentRevision?.revision_id !== revisionID ||
               state.currentRevision?.status !== "DRAFT" || !canEdit()) {
             status.textContent = tr("تغيّرت المسودة أو الصلاحية؛ أعد فتح فاحص الكيو قبل الحفظ.",
               "The Draft or your access changed. Reopen the Cue Inspector before saving.");
@@ -2277,9 +2282,10 @@
           try {
             await api(`/api/v1/projects/${encodeURIComponent(projectID)}/cues/${encodeURIComponent(cue.cue_id)}`,
               { method: "PUT", json: body });
-            if (!form.isConnected || state.project?.project_id !== projectID) return;
+            if (!viewCurrent() || !form.isConnected || state.project?.project_id !== projectID) return;
             const scrollY = window.scrollY;
             await renderCues(tr("تم تحديث الملصق والملاحظات في المسودة.", "Cue label and notes updated in Draft."));
+            if (!viewCurrent()) return;
             window.scrollTo(0, scrollY);
             const row = Array.from(content.querySelectorAll("tr[data-cue-id]"))
               .find((item) => item.dataset.cueId === cue.cue_id && !item.hidden);
@@ -2289,7 +2295,7 @@
               summary.focus({ preventScroll: true });
             }
           } catch (error) {
-            if (form.isConnected && state.project?.project_id === projectID) status.textContent = errorMessage(error);
+            if (viewCurrent() && form.isConnected && state.project?.project_id === projectID) status.textContent = errorMessage(error);
           } finally {
             if (saveButton.isConnected) saveButton.disabled = false;
           }
@@ -2367,35 +2373,36 @@
       tableWrap.before(historyToolbar);
 
       const projectID = state.project?.project_id;
+      const historyCurrent = captureOperatorView("cues");
       const historyPath = `/api/v1/projects/${encodeURIComponent(projectID || "")}/cue-draft-history`;
       const loadHistory = async () => {
         try {
           const result = await api(historyPath);
-          if (!historyToolbar.isConnected || state.project?.project_id !== projectID) return;
+          if (!historyCurrent() || !historyToolbar.isConnected || state.project?.project_id !== projectID) return;
           setCueDraftHistoryButtonState(undo, redo, result);
           historyStatus.textContent = result.can_undo || result.can_redo
             ? tr("التغييرات محفوظة لهذا المستخدم في المسودة الحالية.", "Changes are persisted for this user in the current Draft.")
             : tr("لا توجد تغييرات قابلة للتراجع.", "No changes are available to undo.");
         } catch (error) {
-          if (!historyToolbar.isConnected || state.project?.project_id !== projectID) return;
+          if (!historyCurrent() || !historyToolbar.isConnected || state.project?.project_id !== projectID) return;
           undo.disabled = redo.disabled = true;
           historyStatus.textContent = errorMessage(error);
         }
       };
       const moveHistory = async (direction, button) => {
-        if (!historyToolbar.isConnected || button.disabled || state.project?.project_id !== projectID) return;
+        if (!historyCurrent() || !historyToolbar.isConnected || button.disabled || state.project?.project_id !== projectID) return;
         undo.disabled = redo.disabled = true;
         historyStatus.textContent = direction === "UNDO"
           ? tr("جاري التراجع عن تغيير المسودة…", "Undoing Draft change…")
           : tr("جاري إعادة تغيير المسودة…", "Redoing Draft change…");
         try {
           await api(historyPath, {method: "POST", json: {direction}});
-          if (state.project?.project_id !== projectID) return;
+          if (!historyCurrent() || !historyToolbar.isConnected || state.project?.project_id !== projectID) return;
           await renderCues(direction === "UNDO"
             ? tr("تم التراجع عن آخر تغيير للمسودة.", "Undid the latest Draft change.")
             : tr("تمت إعادة تغيير المسودة.", "Redid the Draft change."));
         } catch (error) {
-          if (!historyToolbar.isConnected || state.project?.project_id !== projectID) return;
+          if (!historyCurrent() || !historyToolbar.isConnected || state.project?.project_id !== projectID) return;
           if (error?.status === 409) {
             await renderCues(tr("تغيّرت المسودة أو ارتباطات الكيو؛ حُدثت القائمة. راجعها قبل التراجع.",
               "The Draft or Cue references changed. The list was refreshed; review it before undoing."), "warn");
@@ -2478,7 +2485,9 @@
 
   const previousRender = renderCues;
   renderCues = async function sc008RenderCues(...args) {
+    const current = captureOperatorView("cues");
+    const request = state.cueStudioRequest = {};
     await previousRender(...args);
-    enhanceCueList();
+    if (current() && request === state.cueStudioRequest) enhanceCueList();
   };
 })();

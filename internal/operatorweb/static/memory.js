@@ -318,13 +318,13 @@ function downloadSessionTrace(session, cues, events) {
 }
 
 async function renderRehearsalApproval(container, projectID, session) {
-  const user = state.user;
+  const {user, csrf, navigation} = state;
   // The same approval card may refresh twice before its first read returns.
   // Only the newest request may render or submit a selection.
   const requestToken = {};
   container.stagecoreApprovalRequest = requestToken;
   const current = () => container.stagecoreApprovalRequest === requestToken &&
-    container.isConnected && state.user === user &&
+    container.isConnected && state.user === user && state.csrf === csrf && state.navigation === navigation &&
     state.project?.project_id === projectID && state.page === "sessions";
   const base = `/api/v1/projects/${encodeURIComponent(projectID)}/timing-intelligence`;
   try {
@@ -372,9 +372,11 @@ async function renderRehearsalApproval(container, projectID, session) {
 }
 
 function beginSessionMemoryRead() {
+  const {csrf, navigation} = state;
   const request = { user: state.user, projectID: state.project.project_id };
   state.sessionMemoryRequest = request;
-  return () => state.sessionMemoryRequest === request && state.user === request.user &&
+  return () => state.csrf === csrf && state.navigation === navigation &&
+    state.sessionMemoryRequest === request && state.user === request.user &&
     state.project?.project_id === request.projectID && state.page === "sessions";
 }
 
@@ -438,9 +440,10 @@ async function prepareSessionComparison(primarySession, primaryCues, primaryEven
   const choice = el("sessionComparisonChoice");
   choice?.addEventListener("change", async () => {
     const result = el("sessionComparisonResult");
-    if (!result || !choice.value) return;
+    if (!current() || !result) return;
     const request = {};
     panel.stagecoreComparisonRequest = request;
+    if (!choice.value) { result.textContent = ""; return; }
     result.textContent = "Loading comparison…";
     try {
       const detail = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/sessions/${encodeURIComponent(choice.value)}`);
@@ -465,14 +468,29 @@ function choiceOptions(items, idKey, labeler, selected = "") {
 }
 
 async function renderNotes(filters = {}) {
-  const choices = await loadNoteChoices();
+  const view = captureOperatorView("notes");
+  if (!view() || !state.project) return;
+  const request = state.noteRequest = {};
+  const current = () => view() && state.noteRequest === request;
+  const failed = (error) => {
+    if (!current()) return;
+    setMessage(globalMessage, errorMessage(error), "error");
+    content.innerHTML = `<button id="retryNotes" class="button" type="button">${document.documentElement.lang.startsWith("ar") ? "إعادة تحميل الملاحظات" : "Reload notes"}</button>`;
+    el("retryNotes").addEventListener("click", () => current() && renderNotes(filters));
+  };
+  let choices, payload;
+  try { choices = await loadNoteChoices(); }
+  catch (error) { return failed(error); }
+  if (!current()) return;
   const params = new URLSearchParams();
   if (filters.status) params.set("status", filters.status);
   if (filters.category) params.set("category", filters.category);
   if (filters.sessionID) params.set("session_id", filters.sessionID);
   if (filters.cueID) params.set("cue_id", filters.cueID);
   const query = params.toString() ? `?${params}` : "";
-  const payload = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/notes${query}`);
+  try { payload = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/notes${query}`); }
+  catch (error) { return failed(error); }
+  if (!current()) return;
   const notes = payload.notes || [];
   const writable = canWriteNotes();
   content.innerHTML = `
@@ -523,8 +541,8 @@ async function renderNotes(filters = {}) {
     sessionID: el("noteFilterSession").value,
     cueID: el("noteFilterCue").value,
   });
-  el("applyNoteFilters").addEventListener("click", () => renderNotes(currentFilters()).catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
-  el("clearNoteFilters").addEventListener("click", () => renderNotes({}).catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
+  el("applyNoteFilters").addEventListener("click", () => current() && renderNotes(currentFilters()).catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
+  el("clearNoteFilters").addEventListener("click", () => current() && renderNotes({}).catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
 
   if (!writable) return;
   const editor = el("noteEditor");
@@ -542,6 +560,8 @@ async function renderNotes(filters = {}) {
   el("cancelNoteEdit").addEventListener("click", () => { resetEditor(); editor.classList.add("hidden"); });
   el("noteForm").addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (!current() || request.saving) return;
+    request.saving = true;
     try {
       const noteID = el("editNoteID").value;
       if (noteID) {
@@ -556,9 +576,11 @@ async function renderNotes(filters = {}) {
           },
         });
       }
+      if (!current()) return;
       setMessage(globalMessage, noteID ? "Note updated." : "Note created.", "success");
       await renderNotes(currentFilters());
-    } catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+    } catch (error) { if (current()) setMessage(globalMessage, errorMessage(error), "error"); }
+    finally { request.saving = false; }
   });
   content.querySelectorAll(".edit-note").forEach((button) => {
     button.addEventListener("click", () => {
@@ -579,12 +601,15 @@ async function renderNotes(filters = {}) {
   });
   content.querySelectorAll(".resolve-note, .reopen-note").forEach((button) => {
     button.addEventListener("click", async () => {
+      if (!current() || button.disabled) return;
+      button.disabled = true;
       const noteID = button.closest(".note-card").dataset.noteId;
       const action = button.classList.contains("resolve-note") ? "resolve" : "reopen";
       try {
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/notes/${encodeURIComponent(noteID)}/${action}`, { method: "POST" });
-        await renderNotes(currentFilters());
-      } catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+        if (current()) await renderNotes(currentFilters());
+      } catch (error) { if (current()) setMessage(globalMessage, errorMessage(error), "error"); }
+      finally { button.disabled = false; }
     });
   });
 }
@@ -593,11 +618,13 @@ navigate = async function stagecoreMemoryNavigate(page) {
   if (page !== "sessions" && page !== "notes") return stagecoreMemoryNavigateBase(page);
   if (!state.project) return;
   setPage(page);
+  const current = captureOperatorView();
+  content.replaceChildren();
   setMessage(globalMessage, "");
   try {
     if (page === "sessions") await renderSessions();
     else await renderNotes();
   } catch (error) {
-    setMessage(globalMessage, errorMessage(error), "error");
+    if (current()) setMessage(globalMessage, errorMessage(error), "error");
   }
 };

@@ -1864,13 +1864,11 @@
 
   async function injectDraftDiscard() {
     if (state.user?.role !== "OWNER" || !state.project || state.page !== "configuration") return;
-    let model;
-    try {
-      model = await loadConfiguration();
-    } catch (_) {
-      return;
-    }
-    const revision = model?.revision;
+    const view = captureOperatorView("configuration");
+    const displayed = state.displayedConfiguration;
+    const current = () => view() && displayed === state.displayedConfiguration;
+    // Use the revision already displayed, never a second read of a newer Draft.
+    const revision = displayed?.revision;
     if (!revision || revision.status !== "DRAFT" || !revision.parent_revision_id) return;
     const target = document.getElementById("content");
     if (!target || target.querySelector("#discardDraftZone")) return;
@@ -1884,6 +1882,7 @@
       <button id="discardDraftButton" class="button danger" type="button">${esc(t("discardDraft"))}</button>`;
     target.appendChild(zone);
     document.getElementById("discardDraftButton")?.addEventListener("click", async () => {
+      if (!current() || !zone.isConnected) return;
       const confirmation = t("discardConfirm", { draft: revision.revision_id, parent: revision.parent_revision_id });
       if (!globalThis.confirm(confirmation)) return;
       const reason = globalThis.prompt(t("discardReason"), "") ?? "";
@@ -1894,12 +1893,12 @@
           method: "DELETE",
           body: JSON.stringify({ reason }),
         });
-        await loadProjects();
+        if (!current() || !await loadProjects() || !current()) return;
         state.project = state.projects.find((project) => (project.project_id || project.id) === currentProjectID()) || state.project;
         await window.renderConfiguration();
-        setMessage(globalMessage, t("draftDiscarded"), "success");
+        if (view()) setMessage(globalMessage, t("draftDiscarded"), "success");
       } catch (error) {
-        setMessage(globalMessage, errorMessage(error), "error");
+        if (view()) setMessage(globalMessage, errorMessage(error), "error");
         button.disabled = false;
       }
     });
@@ -1909,8 +1908,9 @@
     const base = window.renderConfiguration;
     if (typeof base !== "function" || base.__phase4Wrapped) return;
     const wrapped = async function (...args) {
+      const current = captureOperatorView("configuration");
       const result = await base.apply(this, args);
-      await injectDraftDiscard();
+      if (current()) await injectDraftDiscard();
       return result;
     };
     wrapped.__phase4Wrapped = true;

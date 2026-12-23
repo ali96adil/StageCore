@@ -46,7 +46,7 @@ function loadProjectPreflight(projectID) {
   const user = state.user;
   const key = `${csrf}\u001f${projectID}`;
   const existing = projectPreflightRequests.get(key);
-  if (existing) return existing;
+  if (existing && existing.user === user) return existing.promise;
   const request = api(`/api/v1/projects/${encodeURIComponent(projectID)}/preflight`)
     .then((report) => {
       if (state.csrf === csrf && state.user === user && state.project?.project_id === projectID) {
@@ -59,9 +59,9 @@ function loadProjectPreflight(projectID) {
       return report;
     })
     .finally(() => {
-      if (projectPreflightRequests.get(key) === request) projectPreflightRequests.delete(key);
+      if (projectPreflightRequests.get(key)?.promise === request) projectPreflightRequests.delete(key);
     });
-  projectPreflightRequests.set(key, request);
+  projectPreflightRequests.set(key, { user, promise: request });
   return request;
 }
 
@@ -167,10 +167,47 @@ function canRuntime() {
   return ["OWNER", "TECHNICIAN", "OPERATOR"].includes(state.user?.role);
 }
 
+function clearOperatorProjectState() {
+  state.workspaceProjectID = "";
+  state.pendingCueCheck = null;
+  state.pendingSnapshot = null;
+  state.pendingRuntimeStart = null;
+  state.cues = [];
+  state.currentRevision = null;
+  state.validation = null;
+  state.showConfigurationLock = null;
+  state.runtimeCueReceipt = null;
+  state.runtimeEndedRehearsal = null;
+  state.runtimeForceExitAvailable = false;
+  state.runtimePreflight = null;
+  state.runtimePreflightUser = null;
+  state.runtimePreflightRefreshing = false;
+  state.runtimePreflightRequestKey = "";
+  state.runtimePreflightRetryAfter = 0;
+  ++state.runtimePreflightRequestGeneration;
+  state.displayedConfiguration = null;
+  state.f002Targets = [];
+  state.f002Tablets = [];
+  state.f002Lighting = {nodes: []};
+  state.f002StageLasers = {devices: []};
+  state.f002MachineRoles = [];
+  state.f002Companions = [];
+  state.f002InstalledAddons = new Set();
+  projectPreflightRequests.clear();
+  setShowSessionPresentation(false);
+  if (cueDialog.open) cueDialog.close();
+}
+
 function showLogin(message = "") {
   stopRuntimePolling();
+  state.navigation = {};
+  ++state.projectOpenGeneration;
   state.user = null;
   state.project = null;
+  state.projects = [];
+  clearOperatorProjectState();
+  content.replaceChildren();
+  setMessage(globalMessage, "");
   if (typeof scFilesUpdateForProject === "function") scFilesUpdateForProject("");
   loginView.classList.remove("hidden");
   appView.classList.add("hidden");
@@ -215,8 +252,7 @@ async function boot() {
     }
     state.user = me.user;
     showApp();
-    await loadProjects();
-    renderProjects();
+    if (await loadProjects()) renderProjects();
   } catch (_) {
     showLogin();
   }
@@ -224,6 +260,8 @@ async function boot() {
 
 el("loginForm").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (state.signingIn) return;
+  state.signingIn = true;
   setMessage(loginMessage, "Signing in…");
   try {
     const payload = await apiLogin(el("username").value, el("password").value);
@@ -232,11 +270,12 @@ el("loginForm").addEventListener("submit", async (event) => {
     sessionStorage.setItem("stagecore_csrf", state.csrf);
     el("password").value = "";
     showApp();
-    await loadProjects();
-    renderProjects();
+    if (await loadProjects()) renderProjects();
     setMessage(loginMessage, "");
   } catch (error) {
     setMessage(loginMessage, errorMessage(error), "error");
+  } finally {
+    state.signingIn = false;
   }
 });
 
@@ -259,8 +298,10 @@ async function apiLogin(username, password) {
 }
 
 el("logoutButton").addEventListener("click", async () => {
+  const {user, csrf} = state;
   try { await api("/api/v1/auth/logout", { method: "POST" }); }
   catch (_) { /* local state is cleared even if the server already revoked it */ }
+  if (state.csrf !== csrf || (state.user && state.user !== user)) return;
   state.csrf = "";
   sessionStorage.removeItem("stagecore_csrf");
   showLogin("Signed out.");
@@ -268,15 +309,30 @@ el("logoutButton").addEventListener("click", async () => {
 
 el("projectsNav").addEventListener("click", async () => {
   setPage("projects");
-  await loadProjects();
-  renderProjects();
+  const current = captureOperatorView();
+  content.replaceChildren();
+  try {
+    if (await loadProjects() && current()) renderProjects();
+  } catch (error) {
+    if (current()) setMessage(globalMessage, errorMessage(error), "error");
+  }
 });
 
 document.querySelectorAll("[data-page]").forEach((button) => {
   button.addEventListener("click", () => navigate(button.dataset.page));
 });
 
+// Each navigation has its own identity, even on a round trip to the same page.
+function captureOperatorView(page = state.page) {
+  const { user, csrf, navigation } = state;
+  const projectID = state.project?.project_id;
+  return () => state.navigation === navigation && state.page === page &&
+    state.user === user && state.csrf === csrf && state.project?.project_id === projectID;
+}
+
 function setPage(page) {
+  state.navigation = {};
+  ++state.projectOpenGeneration;
   state.page = page;
   document.querySelectorAll(".nav-button").forEach((button) => button.classList.remove("active"));
   if (page === "projects") el("projectsNav").classList.add("active");
@@ -286,6 +342,8 @@ function setPage(page) {
 
 function renderPageLoading(page) {
   const copy = {
+    dashboard: ["Dashboard", "Loading the selected Project…", "جارٍ تحميل المشروع المحدد…"],
+    files: ["Files", "Loading Project files…", "جارٍ تحميل ملفات المشروع…"],
     runtime: ["Runtime", "Loading the selected Project's current runtime state…", "تحميل حالة التشغيل الحالية للمشروع المحدد…"],
     preflight: ["Preflight", "Checking the selected Project against live Hub state…", "جارٍ فحص المشروع المحدد مقابل حالة Hub الحالية…"],
     cues: ["Cues", "Loading Cues for the selected Project…", "جارٍ تحميل كيوهات المشروع المحدد…"],
@@ -305,6 +363,7 @@ function setShowSessionPresentation(active) {
 async function navigate(page) {
   if (!state.project) return;
   setPage(page);
+  const current = captureOperatorView();
   setMessage(globalMessage, "");
   renderPageLoading(page);
   try {
@@ -313,16 +372,26 @@ async function navigate(page) {
     if (page === "cues") await renderCues();
     if (page === "runtime") await renderRuntime(true);
   } catch (error) {
-    setMessage(globalMessage, errorMessage(error), "error");
+    if (current()) setMessage(globalMessage, errorMessage(error), "error");
   }
 }
 
 async function loadProjects() {
-  const payload = await api("/api/v1/projects");
+  const current = captureOperatorView();
+  const request = state.projectListRequest = {};
+  const latest = () => current() && state.projectListRequest === request;
+  let payload;
+  try { payload = await api("/api/v1/projects"); }
+  catch (error) {
+    if (!latest()) return false;
+    throw error;
+  }
+  if (!latest()) return false;
   state.projects = payload.projects || [];
   if (state.project) {
     state.project = state.projects.find((item) => item.project_id === state.project.project_id) || state.project;
   }
+  return true;
 }
 
 function renderProjects() {
@@ -384,20 +453,26 @@ async function renameProject(projectID, button) {
   }
   if (name === project.name) return;
   if (button) button.disabled = true;
+  const current = captureOperatorView();
   try {
     const updated = await api(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
       method: "PATCH", json: {name},
     });
-    await loadProjects();
+    if (!current()) return;
+    if (!await loadProjects() || !current()) return;
     if (state.project?.project_id === projectID) {
       state.project = updated.project;
       updateWorkspaceProject();
     }
     if (state.page === "projects") renderProjects();
-    else if (state.page === "dashboard") await renderDashboard();
+    else if (state.page === "dashboard") {
+      await renderDashboard();
+      if (!current()) return;
+    }
     setMessage(globalMessage, ar ? "تم تغيير اسم المشروع دون تعديل الكيوهات أو السناب شوت." :
       "Project renamed without changing Cues or the Published Snapshot.", "success");
   } catch (error) {
+    if (!current()) return;
     setMessage(globalMessage, errorMessage(error), "error");
   } finally {
     if (button) button.disabled = false;
@@ -416,17 +491,26 @@ async function duplicateProject(sourceID, button) {
   }
   if (!confirm(`Duplicate “${source.name}” as “${cleanName}”? Cues, notes and authoring settings will be copied. The new Project starts as an unpublished Draft; physical Stage Devices, Machine Role assignments and running Sessions are NOT transferred.`)) return;
   button.disabled = true;
+  const current = captureOperatorView();
+  const generation = ++state.projectOpenGeneration;
   try {
     const result = await api(`/api/v1/projects/${encodeURIComponent(sourceID)}/duplicate`, {
       method: "POST",
       json: { name: cleanName },
     });
-    await loadProjects();
+    if (!current() || generation !== state.projectOpenGeneration) return;
+    if (!await loadProjects() || !current() || generation !== state.projectOpenGeneration) return;
     state.project = result.project;
     updateWorkspaceProject();
-    await navigate("dashboard");
+    const {user: owner, csrf: token} = state;
+    const selected = state.project.project_id;
+    const opening = navigate("dashboard");
+    const destination = state.navigation;
+    await opening;
+    if (destination !== state.navigation || state.project?.project_id !== selected || state.page !== "dashboard" || state.user !== owner || state.csrf !== token) return;
     setMessage(globalMessage, "Project duplicated. Review device bindings and Publish a new Snapshot before starting a Session.", "success");
   } catch (error) {
+    if (!current() || generation !== state.projectOpenGeneration) return;
     setMessage(globalMessage, errorMessage(error), "error");
   } finally {
     button.disabled = false;
@@ -435,18 +519,33 @@ async function duplicateProject(sourceID, button) {
 
 async function createProject(event) {
   event.preventDefault();
+  const current = captureOperatorView();
+  const form = event.currentTarget;
+  if (!canEdit() || form.dataset.saving) return;
+  const generation = ++state.projectOpenGeneration;
+  form.dataset.saving = "true";
   try {
     const payload = await api("/api/v1/projects", {
       method: "POST",
       json: { name: el("newProjectName").value.trim(), description: el("newProjectDescription").value.trim() },
     });
-    await loadProjects();
+    if (!current() || generation !== state.projectOpenGeneration) return;
+    if (!await loadProjects() || !current() || generation !== state.projectOpenGeneration) return;
     state.project = payload.project;
     updateWorkspaceProject();
+    const {user: owner, csrf: token} = state;
+    const selected = state.project.project_id;
+    const opening = navigate("dashboard");
+    const destination = state.navigation;
+    await opening;
+    if (destination !== state.navigation || state.project?.project_id !== selected || state.page !== "dashboard" || state.user !== owner || state.csrf !== token) return;
     setMessage(globalMessage, "Project created.", "success");
-    await navigate("dashboard");
+    return true;
   } catch (error) {
+    if (!current() || generation !== state.projectOpenGeneration) return;
     setMessage(globalMessage, errorMessage(error), "error");
+  } finally {
+    delete form.dataset.saving;
   }
 }
 
@@ -457,9 +556,14 @@ async function openProject(projectID) {
   try {
     const payload = await api(`/api/v1/projects/${encodeURIComponent(projectID)}`);
     if (generation !== state.projectOpenGeneration || state.user !== user || state.csrf !== csrf) return;
+    if (payload.project?.project_id !== projectID) return;
     state.project = payload.project;
     updateWorkspaceProject();
-    await navigate("dashboard");
+    const opening = navigate("dashboard");
+    const destination = state.navigation;
+    await opening;
+    return state.navigation === destination && state.page === "dashboard" &&
+      state.user === user && state.csrf === csrf && state.project?.project_id === projectID;
   } catch (error) {
     if (generation === state.projectOpenGeneration && state.user === user && state.csrf === csrf) {
       setMessage(globalMessage, errorMessage(error), "error");
@@ -468,6 +572,11 @@ async function openProject(projectID) {
 }
 
 function updateWorkspaceProject() {
+  const projectID = state.project?.project_id || "";
+  if (projectID !== state.workspaceProjectID) {
+    clearOperatorProjectState();
+    state.workspaceProjectID = projectID;
+  }
   el("workspaceNav").classList.remove("hidden");
   el("workspaceProjectName").textContent = state.project?.name || "Project";
   if (typeof scFilesUpdateForProject === "function") scFilesUpdateForProject(state.project?.project_id || "");
@@ -479,6 +588,7 @@ function pill(text, kind = "neutral") {
 
 async function renderDashboard() {
   const user = state.user;
+  const csrf = state.csrf;
   const selectedProjectID = state.project?.project_id || "";
   const generation = state.dashboardRenderGeneration = (state.dashboardRenderGeneration || 0) + 1;
   const projectID = encodeURIComponent(state.project.project_id);
@@ -487,7 +597,8 @@ async function renderDashboard() {
     api(`/api/v1/projects/${projectID}/runtime`).catch(() => null),
   ]);
   if (state.dashboardRenderGeneration !== generation || state.page !== "dashboard" ||
-      state.user !== user || state.project?.project_id !== selectedProjectID) return;
+      state.user !== user || state.csrf !== csrf || state.project?.project_id !== selectedProjectID) return;
+  if (dashboard.project?.project_id !== selectedProjectID) return;
   state.project = dashboard.project;
   updateWorkspaceProject();
   const showSessionActive = runtime?.session?.type === "SHOW" || runtime?.mode === "SHOW" ||
@@ -666,19 +777,17 @@ function applyCueListFilters() {
 }
 
 async function renderCues(message = "", messageKind = "success") {
-  const user = state.user;
+  const {user, csrf, navigation} = state;
   const projectID = state.project?.project_id || "";
   const encodedProjectID = encodeURIComponent(projectID);
   const renderGeneration = ++state.cueRenderGeneration;
   const isCurrent = () => state.cueRenderGeneration === renderGeneration &&
-    state.page === "cues" && state.user === user && state.project?.project_id === projectID;
+    state.page === "cues" && state.csrf === csrf && state.navigation === navigation && state.user === user && state.project?.project_id === projectID;
   const [payload, runtime] = await Promise.all([
     loadCues(projectID),
     api(`/api/v1/projects/${encodedProjectID}/runtime`).catch(() => null),
   ]);
   if (!isCurrent()) return;
-  state.cues = payload.cues || [];
-  state.currentRevision = payload.revision || null;
   const hasDraft = payload.revision?.status === "DRAFT";
   let validation = null;
   if (hasDraft) {
@@ -687,6 +796,8 @@ async function renderCues(message = "", messageKind = "success") {
     if (!isCurrent()) return;
   }
 
+  state.cues = payload.cues || [];
+  state.currentRevision = payload.revision || null;
   state.validation = validation;
   const canModify = canEdit();
   const canControl = canRuntime();
@@ -815,8 +926,13 @@ async function renderCues(message = "", messageKind = "success") {
 }
 
 async function testCueFromWorkspace(cueID) {
+  const origin = captureOperatorView("cues");
+  if (!origin() || state.pendingCueCheck?.()) return;
+  const viewCurrent = () => origin() && state.pendingCueCheck === viewCurrent;
+  state.pendingCueCheck = viewCurrent;
   try {
     let runtime = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/runtime`);
+    if (!viewCurrent()) return;
     if (runtime.mode === "SHOW" || runtime.session?.type === "SHOW") {
       setMessage(globalMessage, "Cue Check is blocked in SHOW. Use Runtime controls for live operation.", "warn");
       return;
@@ -831,6 +947,7 @@ async function testCueFromWorkspace(cueID) {
       return;
     }
 
+    const snapshotID = runtime.runtime_snapshot?.runtime_snapshot_id;
     const startRehearsal = !runtime.session;
     let rehearsalSessionID = runtime.session?.session_id;
     let startWarning = "";
@@ -848,9 +965,17 @@ async function testCueFromWorkspace(cueID) {
           request_id: requestID(),
         },
       });
+      if (!viewCurrent()) return;
       rehearsalSessionID = started.session?.session_id;
       startWarning = String(started.result?.payload?.device_scope_warning || "").trim();
       runtime = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/runtime`);
+      if (!viewCurrent()) return;
+    }
+    if (startRehearsal && (runtime.managed_output_blackout || runtime.mode === "SHOW" ||
+        (snapshotID && runtime.runtime_snapshot?.runtime_snapshot_id !== snapshotID) ||
+        !(runtime.cues || []).some(cue => cue.cue_id === cueID))) {
+      setMessage(globalMessage, "Runtime changed while starting Rehearsal. Check the published Cue before testing again.", "warn");
+      return;
     }
     if (!rehearsalSessionID || runtime.session?.session_id !== rehearsalSessionID || runtime.session.type !== "REHEARSAL") {
       setMessage(globalMessage, "Cue Check requires an active REHEARSAL Session.", "warn");
@@ -868,19 +993,27 @@ async function testCueFromWorkspace(cueID) {
         confirm: true,
       },
     });
+    if (!viewCurrent()) return;
     await renderCues(
       `Testing published Cue: ${publishedCue.display_label || ""} · ${publishedCue.name}${startWarning ? ` · DEGRADED: ${startWarning}` : ""}`,
       startWarning ? "warn" : "",
     );
   } catch (error) {
+    if (!viewCurrent()) return;
     setMessage(globalMessage, errorMessage(error), error.status === 409 ? "warn" : "error");
+  } finally {
+    if (state.pendingCueCheck === viewCurrent) state.pendingCueCheck = null;
   }
 }
 
 async function stopCueFromWorkspace() {
+  const viewCurrent = captureOperatorView("cues");
+  if (!viewCurrent()) return;
   if (!confirm("STOP ALL CUES interrupts every active Cue in this Session, including pending delays and interruptible Actions. It does not guarantee blackout. Continue?")) return;
+  state.pendingCueCheck = null;
   try {
     const runtime = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/runtime`);
+    if (!viewCurrent()) return;
     if (!runtime.session) {
       setMessage(globalMessage, "No active Session or Cue to stop.", "warn");
       return;
@@ -889,15 +1022,21 @@ async function stopCueFromWorkspace() {
       method: "POST",
       json: { request_id: requestID() },
     });
+    if (!viewCurrent()) return;
     await renderCues("STOP ALL CUES requested.");
   } catch (error) {
+    if (!viewCurrent()) return;
     setMessage(globalMessage, errorMessage(error), error.status === 409 ? "warn" : "error");
   }
 }
 
 async function setCueWorkspaceBlackout(enabled) {
+  const viewCurrent = captureOperatorView("cues");
+  if (!viewCurrent()) return;
+  if (enabled) state.pendingCueCheck = null;
   try {
     const runtime = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/runtime`);
+    if (!viewCurrent()) return;
     const activeSession = !!runtime.session;
     const warning = enabled
       ? `${activeSession ? "Emergency" : "EDIT"} BLACKOUT managed Lighting, StageLaser, Tablet and Native Visual outputs? Audio and external VDMX/OSC remain unchanged.`
@@ -913,9 +1052,11 @@ async function setCueWorkspaceBlackout(enabled) {
         confirm: enabled ? "BLACKOUT" : "CLEAR",
       },
     });
+    if (!viewCurrent()) return;
     const summary = emergencyDomainSummary(payload.result?.payload);
     await renderCues(`${enabled ? "Managed blackout applied." : "Managed blackout clear requested."}${summary ? " " + summary : ""}`);
   } catch (error) {
+    if (!viewCurrent()) return;
     setMessage(globalMessage, errorMessage(error), "error");
   }
 }
@@ -1120,6 +1261,7 @@ function openCueEditor(cue) {
   el("cueNotes").value = cue?.notes_summary || "";
   actionsEditor.innerHTML = "";
   (cue?.actions || []).forEach(addActionEditor);
+  cueDialog.viewCurrent = captureOperatorView();
   cueDialog.showModal();
 }
 
@@ -1152,6 +1294,10 @@ el("cancelCueButton").addEventListener("click", () => cueDialog.close());
 
 cueForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const view = cueDialog.viewCurrent;
+  const current = () => cueDialog.open && cueDialog.viewCurrent === view && view?.();
+  if (!current() || cueDialog.savingView === view) return;
+  cueDialog.savingView = view;
   const cueID = el("cueId").value;
   try {
     const actions = [...actionsEditor.querySelectorAll(".action-editor")].map((card, index) => ({
@@ -1199,11 +1345,18 @@ cueForm.addEventListener("submit", async (event) => {
       ? `/api/v1/projects/${encodeURIComponent(state.project.project_id)}/cues/${encodeURIComponent(cueID)}`
       : `/api/v1/projects/${encodeURIComponent(state.project.project_id)}/cues`;
     await api(path, { method: cueID ? "PUT" : "POST", json: body });
+    if (!current()) return;
     cueDialog.dispatchEvent(new Event("stagecore:cue-saved"));
     cueDialog.close();
+    if (state.page !== "cues") {
+      await navigate("cues");
+      return;
+    }
     await renderCues(cueID ? "Cue updated in Draft. Publish a new Runtime Snapshot and start a new Rehearsal to apply the delay." : "Cue created in Draft. Publish a Runtime Snapshot and start a new Rehearsal to test it.");
   } catch (error) {
-    setMessage(globalMessage, errorMessage(error), "error");
+    if (cueDialog.viewCurrent === view && view()) setMessage(globalMessage, errorMessage(error), "error");
+  } finally {
+    if (cueDialog.savingView === view) cueDialog.savingView = null;
   }
 });
 
@@ -1212,6 +1365,8 @@ function nextCueOrder() {
 }
 
 async function toggleCue(id) {
+  const viewCurrent = captureOperatorView("cues");
+  if (!viewCurrent()) return;
   const cue = cueByID(id);
   if (!cue) return;
   if (cue.enabled) {
@@ -1228,8 +1383,12 @@ async function toggleCue(id) {
       method: "PUT",
       json: cueWriteBody(cue, { enabled: !cue.enabled }),
     });
+    if (!viewCurrent()) return;
     await renderCues(cue.enabled ? "Cue disabled." : "Cue enabled.");
-  } catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+  } catch (error) {
+    if (!viewCurrent()) return;
+    setMessage(globalMessage, errorMessage(error), "error");
+  }
 }
 
 function cueWriteBody(cue, overrides = {}) {
@@ -1259,6 +1418,8 @@ function cueWriteBody(cue, overrides = {}) {
 }
 
 async function duplicateCue(id) {
+  const viewCurrent = captureOperatorView("cues");
+  if (!viewCurrent()) return;
   const cue = cueByID(id);
   if (!cue) return;
   try {
@@ -1266,11 +1427,17 @@ async function duplicateCue(id) {
       method: "POST",
       json: { display_label: `${cue.display_label} copy`, name: `${cue.name} Copy`, order_index: nextCueOrder() },
     });
+    if (!viewCurrent()) return;
     await renderCues("Cue duplicated.");
-  } catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+  } catch (error) {
+    if (!viewCurrent()) return;
+    setMessage(globalMessage, errorMessage(error), "error");
+  }
 }
 
 async function deleteCue(id) {
+  const viewCurrent = captureOperatorView("cues");
+  if (!viewCurrent()) return;
   const cue = cueByID(id);
   if (!cue) return;
   const parent = cueByID(cueParentMap().get(id));
@@ -1281,8 +1448,10 @@ async function deleteCue(id) {
   if (!confirm(`Delete Draft Cue “${cue.name}”?`)) return;
   try {
     await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/cues/${encodeURIComponent(id)}?confirm=true`, { method: "DELETE" });
+    if (!viewCurrent()) return;
     await renderCues("Cue deleted from Draft.");
   } catch (error) {
+    if (!viewCurrent()) return;
     if (error.payload?.error_code === "CUE_LINKED_CHILD") {
       await renderCues("This Cue is now linked. Remove it from the parent Cue before deleting it.", "warn");
     } else {
@@ -1292,6 +1461,8 @@ async function deleteCue(id) {
 }
 
 async function moveCue(id, delta) {
+  const viewCurrent = captureOperatorView("cues");
+  if (!viewCurrent()) return;
   const currentIndex = state.cues.findIndex((cue) => cue.cue_id === id);
   const targetIndex = currentIndex + delta;
   if (currentIndex < 0 || targetIndex < 0 || targetIndex >= state.cues.length) return;
@@ -1302,24 +1473,39 @@ async function moveCue(id, delta) {
       method: "POST",
       json: { cue_ids: ordered.map((cue) => cue.cue_id) },
     });
+    if (!viewCurrent()) return;
     await renderCues("Cue order updated.");
-  } catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+  } catch (error) {
+    if (!viewCurrent()) return;
+    setMessage(globalMessage, errorMessage(error), "error");
+  }
 }
 
 async function createCueDraft() {
+  const viewCurrent = captureOperatorView("cues");
+  if (!viewCurrent()) return;
   try {
     await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/configuration/draft`, { method: "POST" });
+    if (!viewCurrent()) return;
     await renderCues("New Draft created. Published Runtime remains unchanged.");
   } catch (error) {
+    if (!viewCurrent()) return;
     setMessage(globalMessage, errorMessage(error), "error");
   }
 }
 
 async function validateDraft() {
+  const viewCurrent = captureOperatorView("cues");
+  if (!viewCurrent()) return;
   try {
-    state.validation = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/validation`);
+    const validation = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/validation`);
+    if (!viewCurrent()) return;
+    state.validation = validation;
     await renderCues(state.validation.valid ? "Draft validation passed." : "Draft contains blocking validation findings.");
-  } catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+  } catch (error) {
+    if (!viewCurrent()) return;
+    setMessage(globalMessage, errorMessage(error), "error");
+  }
 }
 
 async function syncPublishedSnapshotDevices(runtimeSnapshotID) {
@@ -1343,8 +1529,13 @@ function deviceSyncMessage(sync) {
 }
 
 async function syncDevicesFromWorkspace() {
+  const origin = captureOperatorView("cues");
+  if (!origin() || state.pendingSnapshot?.()) return;
+  const viewCurrent = () => origin() && state.pendingSnapshot === viewCurrent;
+  state.pendingSnapshot = viewCurrent;
   try {
     const runtime = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/runtime`);
+    if (!viewCurrent()) return;
     const snapshotID = runtime.runtime_snapshot?.runtime_snapshot_id;
     if (!snapshotID) {
       setMessage(globalMessage, "Publish a Runtime Snapshot before syncing Stage Devices.", "warn");
@@ -1356,35 +1547,49 @@ async function syncDevicesFromWorkspace() {
     }
     if (!confirm("Synchronize all managed v2 Tablets and Lighting to the current Published Runtime Snapshot? Devices may briefly enter safe-media / blackout while authority changes.")) return;
     const sync = await syncPublishedSnapshotDevices(snapshotID);
+    if (!viewCurrent()) return;
     await renderCues(deviceSyncMessage(sync), sync.complete ? "success" : "warn");
   } catch (error) {
+    if (!viewCurrent()) return;
     setMessage(globalMessage, errorMessage(error), "error");
+  } finally {
+    if (state.pendingSnapshot === viewCurrent) state.pendingSnapshot = null;
   }
 }
 
 async function publishDraft() {
+  const origin = captureOperatorView("cues");
+  if (!origin() || state.pendingSnapshot?.()) return;
   if (!confirm("Publish this validated Draft and automatically synchronize all managed v2 Tablets and Lighting to the new immutable Runtime Snapshot? Devices may briefly enter safe-media / blackout while authority changes.")) return;
+  const viewCurrent = () => origin() && state.pendingSnapshot === viewCurrent;
+  state.pendingSnapshot = viewCurrent;
   try {
     const payload = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/publish`, { method: "POST" });
+    if (!viewCurrent()) return;
     const snapshot = payload.runtime_snapshot;
     try {
       const sync = await syncPublishedSnapshotDevices(snapshot.runtime_snapshot_id);
+      if (!viewCurrent()) return;
       await renderCues(
         `Published Runtime Snapshot v${snapshot.snapshot_version}. ${deviceSyncMessage(sync)}`,
         sync.complete ? "success" : "warn",
       );
     } catch (syncError) {
+      if (!viewCurrent()) return;
       await renderCues(
         `Published Runtime Snapshot v${snapshot.snapshot_version}, but automatic device sync did not complete: ${errorMessage(syncError)}`,
         "warn",
       );
     }
   } catch (error) {
+    if (!viewCurrent()) return;
     if (error.payload?.validation?.findings) {
       state.validation = error.payload.validation;
     }
     setMessage(globalMessage, errorMessage(error), "error");
     try { await renderCues(); } catch (_) {}
+  } finally {
+    if (state.pendingSnapshot === viewCurrent) state.pendingSnapshot = null;
   }
 }
 
@@ -1457,15 +1662,16 @@ function runtimePreflightIsFresh(projectID, user, now = Date.now()) {
 }
 
 function refreshRuntimePreflight(projectID, user) {
+  const csrf = state.csrf;
   const requestKey = `${state.csrf}\u001f${projectID}`;
   if (state.runtimePreflightRequestKey === requestKey && state.runtimePreflightRefreshing) return;
-  if (Date.now() < state.runtimePreflightRetryAfter) return;
+  if (state.runtimePreflightRequestKey === requestKey && Date.now() < state.runtimePreflightRetryAfter) return;
   const requestGeneration = ++state.runtimePreflightRequestGeneration;
   state.runtimePreflightRequestKey = requestKey;
   state.runtimePreflightRefreshing = true;
   loadProjectPreflight(projectID).then(() => {
     if (state.runtimePreflightRequestGeneration !== requestGeneration) return;
-    if (state.user !== user || state.project?.project_id !== projectID) {
+    if (state.user !== user || state.csrf !== csrf || state.project?.project_id !== projectID) {
       state.runtimePreflightRefreshing = false;
       state.runtimePreflightRequestKey = "";
       return;
@@ -1475,7 +1681,7 @@ function refreshRuntimePreflight(projectID, user) {
     if (state.page === "runtime") renderRuntime(false, { refreshPreflight: false }).catch(() => {});
   }).catch(() => {
     if (state.runtimePreflightRequestGeneration !== requestGeneration) return;
-    if (state.user !== user || state.project?.project_id !== projectID) {
+    if (state.user !== user || state.csrf !== csrf || state.project?.project_id !== projectID) {
       state.runtimePreflightRefreshing = false;
       state.runtimePreflightRequestKey = "";
       return;
@@ -1490,11 +1696,13 @@ function refreshRuntimePreflight(projectID, user) {
 
 async function renderRuntime(startPolling = false, options = {}) {
   const user = state.user;
+  const {csrf, navigation} = state;
   const rawProjectID = state.project?.project_id || "";
   const projectID = encodeURIComponent(rawProjectID);
   const renderGeneration = ++state.runtimeRenderGeneration;
   const refreshPreflight = options.refreshPreflight !== false;
   const runtime = await api(`/api/v1/projects/${projectID}/runtime`);
+  if (state.csrf !== csrf || state.navigation !== navigation) return;
   if (!runtimeRenderIsCurrent(renderGeneration, user, projectID)) return;
   const preflightFresh = runtimePreflightIsFresh(rawProjectID, user);
   const preflight = preflightFresh ? state.runtimePreflight : null;
@@ -1690,7 +1898,11 @@ async function renderRuntime(startPolling = false, options = {}) {
 }
 
 async function startRuntime(mode) {
+  const origin = captureOperatorView("runtime");
+  if (!origin() || state.pendingRuntimeStart?.()) return;
   if (mode === "SHOW" && !confirm("Enter SHOW mode? Operational readiness warnings are advisory: healthy outputs continue, unavailable outputs stay visible as degraded, and their Actions do not stop later Actions unless FAIL_CUE is explicit. Structural Preflight BLOCK conditions still prevent SHOW entry.")) return;
+  const viewCurrent = () => origin() && state.pendingRuntimeStart === viewCurrent;
+  state.pendingRuntimeStart = viewCurrent;
   try {
     state.runtimeForceExitAvailable = false;
     const started = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/runtime/start`, {
@@ -1700,6 +1912,7 @@ async function startRuntime(mode) {
         ...(mode === "REHEARSAL" ? { rehearsal_purpose: el("rehearsalPurpose")?.value || "PREVIEW" } : {}),
       },
     });
+    if (!viewCurrent()) return;
     const payload = started.result?.payload || {};
     const degradedReasons = Array.isArray(payload.degraded_reasons)
       ? payload.degraded_reasons.map((value) => String(value || "").trim()).filter(Boolean)
@@ -1711,7 +1924,12 @@ async function startRuntime(mode) {
       degraded ? "warn" : "success",
     );
     await renderRuntime(true);
-  } catch (error) { setMessage(globalMessage, errorMessage(error), error.status === 409 ? "warn" : "error"); }
+  } catch (error) {
+    if (!viewCurrent()) return;
+    setMessage(globalMessage, errorMessage(error), error.status === 409 ? "warn" : "error");
+  } finally {
+    if (state.pendingRuntimeStart === viewCurrent) state.pendingRuntimeStart = null;
+  }
 }
 
 async function goRuntime(projectID, runtime) {
@@ -1719,15 +1937,19 @@ async function goRuntime(projectID, runtime) {
 }
 
 async function setCueSchedulingPaused(projectID, runtime, paused) {
+  const viewCurrent = captureOperatorView("runtime");
+  if (!viewCurrent()) return;
   const sessionID = runtime.session?.session_id;
-  if (!sessionID) return;
+  if (!sessionID || projectID !== encodeURIComponent(state.project?.project_id || "")) return;
   try {
     await api(`/api/v1/projects/${projectID}/runtime/${paused ? "pause-cue-scheduling" : "resume-cue-scheduling"}`, {
       method: "POST",
       json: { request_id: requestID(), expected_session_id: sessionID },
     });
+    if (!viewCurrent()) return;
     await renderRuntime(true);
   } catch (error) {
+    if (!viewCurrent()) return;
     setMessage(globalMessage, errorMessage(error), error.status === 409 ? "warn" : "error");
   }
 }
@@ -1735,7 +1957,8 @@ async function setCueSchedulingPaused(projectID, runtime, paused) {
 async function dispatchRuntimeCue(projectID, runtime, operation, extra = {}) {
   const user = state.user;
   const sessionID = runtime.session?.session_id;
-  const matches = () => state.user === user && encodeURIComponent(state.project?.project_id || "") === projectID;
+  const {csrf, navigation} = state;
+  const matches = () => state.user === user && state.csrf === csrf && state.navigation === navigation && state.page === "runtime" && encodeURIComponent(state.project?.project_id || "") === projectID;
   if (!matches() || !sessionID) return;
   const receipt = { user, projectID, sessionID, operation, requestID: requestID(), status: "PENDING" };
   state.runtimeCueReceipt = receipt;
@@ -1760,17 +1983,23 @@ async function dispatchRuntimeCue(projectID, runtime, operation, extra = {}) {
   }
   if (!matches() || state.runtimeCueReceipt !== receipt || state.page !== "runtime") return;
   try { await renderRuntime(true, { refreshPreflight: false }); }
-  catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+  catch (error) { if (matches()) setMessage(globalMessage, errorMessage(error), "error"); }
 }
 
 async function stopCueRuntime() {
+  const viewCurrent = captureOperatorView("runtime");
+  if (!viewCurrent()) return;
   if (!confirm("STOP ALL CUES interrupts every active Cue in this Session, including pending delays and interruptible Actions. It does not guarantee blackout. Continue?")) return;
   try {
     await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/runtime/stop`, {
       method: "POST", json: { request_id: requestID() },
     });
+    if (!viewCurrent()) return;
     await renderRuntime(true);
-  } catch (error) { setMessage(globalMessage, errorMessage(error), error.status === 409 ? "warn" : "error"); }
+  } catch (error) {
+    if (!viewCurrent()) return;
+    setMessage(globalMessage, errorMessage(error), error.status === 409 ? "warn" : "error");
+  }
 }
 
 function emergencyDomainSummary(payload) {
@@ -1790,6 +2019,8 @@ function emergencyDomainSummary(payload) {
 }
 
 async function setEmergencyBlackoutRuntime(enabled, simulationOnly = false) {
+  const viewCurrent = captureOperatorView("runtime");
+  if (!viewCurrent()) return;
   const warning = simulationOnly
     ? (enabled
       ? "Simulate Emergency Blackout for this Simulation Session? This changes only the virtual latch and cannot dispatch to physical outputs."
@@ -1807,6 +2038,7 @@ async function setEmergencyBlackoutRuntime(enabled, simulationOnly = false) {
         confirm: enabled ? "BLACKOUT" : "CLEAR",
       },
     });
+    if (!viewCurrent()) return;
     const summary = emergencyDomainSummary(payload.result?.payload);
     const resultMessage = simulationOnly
       ? `${enabled ? "Virtual Emergency Blackout applied." : "Virtual Emergency Blackout cleared."} No physical outputs were contacted.`
@@ -1814,7 +2046,9 @@ async function setEmergencyBlackoutRuntime(enabled, simulationOnly = false) {
     setMessage(globalMessage, resultMessage, enabled ? "warn" : "success");
     await renderRuntime(true);
   } catch (error) {
+    if (!viewCurrent()) return;
     try { await renderRuntime(true); } catch (_) {}
+    if (!viewCurrent()) return;
     setMessage(globalMessage, errorMessage(error), "error");
   }
 }
@@ -1834,7 +2068,8 @@ async function jumpRuntime(projectID, runtime) {
 async function stopSessionRuntime(active) {
   const user = state.user;
   const projectID = encodeURIComponent(state.project.project_id);
-  const current = () => state.user === user && encodeURIComponent(state.project?.project_id || "") === projectID && state.page === "runtime";
+  const current = captureOperatorView("runtime");
+  if (!current()) return;
   const stopTablets = el("rehearsalStopTablets");
   const tabletSessionID = stopTablets?.checked ? stopTablets.value : "";
   const stopExternal = el("rehearsalStopExternal");
@@ -1869,11 +2104,13 @@ async function stopSessionRuntime(active) {
     if (state.runtimeForceExitAvailable) {
       try { await renderRuntime(true); } catch (_) {}
     }
-    setMessage(globalMessage, errorMessage(error) + suffix, "error");
+    if (current()) setMessage(globalMessage, errorMessage(error) + suffix, "error");
   }
 }
 
 async function forceStopSessionRuntime() {
+  const viewCurrent = captureOperatorView("runtime");
+  if (!viewCurrent()) return;
   const entered = prompt("FORCE EXIT will end the Session even if managed blackout was not confirmed. Outputs may remain active or unknown. Type FORCE to continue.");
   if (String(entered || "").trim().toUpperCase() !== "FORCE") return;
   try {
@@ -1881,13 +2118,19 @@ async function forceStopSessionRuntime() {
       method: "POST",
       json: { request_id: requestID(), force: true, confirm: "FORCE_EXIT_WITHOUT_BLACKOUT" },
     });
+    if (!viewCurrent()) return;
     state.runtimeForceExitAvailable = false;
     setMessage(globalMessage, "Session force-exited. Safe-state confirmation was intentionally bypassed and recorded.", "warn");
     await renderRuntime(true);
-  } catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+  } catch (error) {
+    if (!viewCurrent()) return;
+    setMessage(globalMessage, errorMessage(error), "error");
+  }
 }
 
 async function setProjectBlackoutRuntime(enabled) {
+  const viewCurrent = captureOperatorView("runtime");
+  if (!viewCurrent()) return;
   const warning = enabled
     ? "BLACKOUT managed Lighting, StageLaser, Tablet and Native Visual outputs while in EDIT? Audio and external VDMX/OSC remain unchanged."
     : "Clear sessionless Tablet / Native Visual blackout? Lighting stays dark and StageLaser stays DISARMED/OFF until explicit recovery actions.";
@@ -1897,10 +2140,14 @@ async function setProjectBlackoutRuntime(enabled) {
       method: "POST",
       json: { request_id: requestID(), enabled, confirm: enabled ? "BLACKOUT" : "CLEAR" },
     });
+    if (!viewCurrent()) return;
     const summary = emergencyDomainSummary(payload.result?.payload);
     setMessage(globalMessage, `${enabled ? "EDIT Blackout applied." : "EDIT managed blackout clear requested."}${summary ? " " + summary : ""}`, enabled ? "warn" : "success");
     await renderRuntime(true);
-  } catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
+  } catch (error) {
+    if (!viewCurrent()) return;
+    setMessage(globalMessage, errorMessage(error), "error");
+  }
 }
 
 function startRuntimePolling() {

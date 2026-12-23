@@ -81,7 +81,7 @@ test("Cue Studio saves, reopens and previews a nested mixed compound Cue without
     execution_policy: {linked_cue_mode: "TOGETHER", start_delay_ms: 120},
     actions: [{action_id: "action-laser", order_index: 0, execution_mode: "SEQUENTIAL", target_ref: "LASER", capability_key: "laser.safe_off", parameters: {device_id: "laser-1"}, timeout_policy: {}, error_policy: {}, priority_class: "P1", enabled: true}],
   };
-  const state = {project: {project_id: "project-a"}, cues: [original, child, grandchild]};
+  const state = {page: "cues", project: {project_id: "project-a"}, cues: [original, child, grandchild]};
   const fields = new Map([
     ["cueDialogTitle", {textContent: ""}],
     ["cueId", {value: ""}],
@@ -103,7 +103,7 @@ test("Cue Studio saves, reopens and previews a nested mixed compound Cue without
       return cards;
     },
   };
-  const dialog = {showModal() {}, close() {}, dispatchEvent() {}};
+  const dialog = {showModal() { this.open = true; }, close() { this.open = false; }, dispatchEvent() {}};
   const template = {content: {cloneNode() {
     const card = actionCard();
     return {card, querySelector(selector) { return selector === ".action-editor" ? card : null; }};
@@ -133,6 +133,7 @@ test("Cue Studio saves, reopens and previews a nested mixed compound Cue without
     Event,
   };
   vm.runInNewContext(
+    app.slice(app.indexOf("function captureOperatorView("), app.indexOf("function setPage(")) + "\n" +
     app.slice(editorStart, editorEnd) + "\n" + app.slice(submitStart, submitEnd),
     context
   );
@@ -223,6 +224,11 @@ test("Cue Studio saves, reopens and previews a nested mixed compound Cue without
   assert.equal(cards[0].fields.get(".action-mode").value, "PARALLEL");
   assert.equal(JSON.parse(cards[0].fields.get(".action-parameters").value).levels.warm, 55);
   assert.equal(cards[1].fields.get(".action-target").value, "TABLET");
+
+  const before = requests.length;
+  state.project = {project_id: "other"};
+  await submit({preventDefault() {}});
+  assert.equal(requests.length, before, "an editor opened for another Project cannot write");
 });
 
 test("Cue selection for clipboard copy does not count as an unsaved Draft edit", () => {

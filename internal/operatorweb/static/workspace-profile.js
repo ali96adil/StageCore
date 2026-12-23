@@ -628,8 +628,10 @@ function f017InstallTopbar() {
 /* Hook existing navigation without changing runtime/API semantics. */
 const f017BaseNavigate = navigate;
 navigate = async function f017Navigate(page, ...args) {
-  const result = await f017BaseNavigate(page, ...args);
-  if (state?.project?.project_id && F017_PAGES.includes(page)) f017RememberPage(state.project.project_id, page);
+  const opening = f017BaseNavigate(page, ...args);
+  const current = captureOperatorView(page);
+  const result = await opening;
+  if (current() && state?.project?.project_id && F017_PAGES.includes(page)) f017RememberPage(state.project.project_id, page);
   return result;
 };
 
@@ -637,6 +639,7 @@ const f017BaseOpenProject = openProject;
 openProject = async function f017OpenProject(projectID, ...args) {
   const preferred = f017PreferredPage(projectID);
   const result = await f017BaseOpenProject(projectID, ...args);
+  if (!result || state.project?.project_id !== projectID || state.page !== "dashboard") return result;
   f017ApplyProfile();
   if (preferred !== "dashboard" && !state?.showSessionActive) await navigate(preferred);
   return result;
@@ -645,6 +648,7 @@ openProject = async function f017OpenProject(projectID, ...args) {
 const f017BaseCreateProject = createProject;
 createProject = async function f017CreateProject(event, ...args) {
   const result = await f017BaseCreateProject(event, ...args);
+  if (!result || state.page !== "dashboard" || state.showSessionActive) return result;
   f017ApplyProfile();
   if (state?.project?.project_id) {
     const preferred = f017PreferredPage(state.project.project_id);

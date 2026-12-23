@@ -54,14 +54,27 @@ async function f002Optional(path, fallback) {
 
 renderDashboard = async function f002RenderProjectHome() {
   const projectID = encodeURIComponent(state.project.project_id);
-  const [dashboard, configuration, lockPayload] = await Promise.all([
+  const current = captureOperatorView("dashboard");
+  const generation = ++state.dashboardRenderGeneration;
+  const [dashboard, configuration, lockPayload, runtime] = await Promise.all([
     api(`/api/v1/projects/${projectID}/dashboard`),
     f002Optional(`/api/v1/projects/${projectID}/configuration`, { targets: [], cues: [] }),
     f002Optional(`/api/v1/projects/${projectID}/configuration/lock`, { show_configuration_lock: { locked: false } }),
+    f002Optional(`/api/v1/projects/${projectID}/runtime`, null),
   ]);
+  if (!current() || state.dashboardRenderGeneration !== generation ||
+      dashboard.project?.project_id !== state.project?.project_id) return;
   state.project = dashboard.project;
-  state.showConfigurationLock = lockPayload.show_configuration_lock || { locked: false };
   updateWorkspaceProject();
+  state.showConfigurationLock = lockPayload.show_configuration_lock || { locked: false };
+
+  const liveShow = runtime?.session?.type === "SHOW" || runtime?.mode === "SHOW" ||
+    dashboard.active_session?.type === "SHOW" || dashboard.mode === "SHOW";
+  setShowSessionPresentation(liveShow);
+  if (liveShow) {
+    await navigate("runtime");
+    return;
+  }
 
   const targets = configuration.targets || [];
   const cues = configuration.cues || [];
@@ -431,12 +444,19 @@ function f002InstallTargetDatalist(targets) {
 }
 
 renderConfiguration = async function f002RenderConfiguration(...args) {
+  const current = captureOperatorView("configuration");
   await f002BaseRenderConfiguration(...args);
+  if (!current()) return;
   f002EnhanceConfiguration();
 };
 
-renderCues = async function f002RenderCues(message = "") {
-  await f002BaseRenderCues(message);
+renderCues = async function f002RenderCues(...args) {
+  const view = captureOperatorView("cues");
+  if (!view()) return;
+  const request = state.cueGuideRequest = {};
+  const current = () => view() && state.cueGuideRequest === request;
+  await f002BaseRenderCues(...args);
+  if (!current()) return;
   const projectID = encodeURIComponent(state.project.project_id);
   const [configuration, tabletController, lightingController, stageLaserController, machineRoles, extensionInstallations] = await Promise.all([
     f002Optional(`/api/v1/projects/${projectID}/configuration`, { targets: [] }),
@@ -446,6 +466,7 @@ renderCues = async function f002RenderCues(message = "") {
     f002Optional(`/api/v1/projects/${projectID}/machine-roles`, { roles: [], companions: [] }),
     f002Optional("/api/v1/extensions/installations", { installations: [] }),
   ]);
+  if (!current()) return;
   state.f002Targets = configuration.targets || [];
   state.f002Tablets = tabletController.devices || [];
   state.f002Lighting = lightingController || { nodes: [] };
