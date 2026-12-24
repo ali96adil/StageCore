@@ -9,7 +9,7 @@ const app = fs.readFileSync("internal/operatorweb/static/app.js", "utf8");
 const filterSource = app.slice(app.indexOf("const cueListFilterStoragePrefix"), app.indexOf("async function renderCues("));
 const cueHelpers = app.slice(app.indexOf("function cuePolicyObject("), app.indexOf("function cueParentMapFor("));
 
-function makeView(cues, projectID = "show-a") {
+function makeView(cues, projectID = "show-a", report = null) {
   const values = new Map();
   const rows = [];
   const cueMap = new Map(cues.map((cue) => [cue.cue_id, cue]));
@@ -38,6 +38,7 @@ function makeView(cues, projectID = "show-a") {
     cueListTypeFilter: { value: "all" },
     cueListEnabledFilter: { value: "all" },
     cueListLinkedFilter: { value: "all" },
+    cueListReviewFilter: { value: "all", dispatchEvent() {} },
     cueListEmptyResult: { hidden: true },
     cueListCount: { innerHTML: "" },
   };
@@ -47,19 +48,20 @@ function makeView(cues, projectID = "show-a") {
   };
   const context = {
     state: { user: {user_id: "alice"}, project: { project_id: projectID } },
-    localStorage: storage,
+    localStorage: storage, Event,
     content: { querySelectorAll: () => rows },
     el: (id) => controls[id] || null,
   };
   const runtime = vm.createContext(context);
   vm.runInContext(cueHelpers + filterSource, runtime);
+  const evidence = runtime.cueValidationIndex(cues, report);
   const indexCache = new Map();
   rows.forEach((row, index) => {
-    Object.assign(row.dataset, runtime.cueSearchRecord(cues[index], cueMap, parents, indexCache));
+    Object.assign(row.dataset, runtime.cueSearchRecord(cues[index], cueMap, parents, indexCache, evidence.direct));
     row.dataset.mixed = String(row.dataset.mixed);
     row.dataset.linked = String(row.dataset.linked);
   });
-  return { context: runtime, controls, rows, values, cues };
+  return { context: runtime, evidence, controls, rows, values, cues };
 }
 
 const cues = [
@@ -174,4 +176,91 @@ test("Shared children are indexed once per view and cycles stay bounded", () => 
   const refreshed = makeView([cues[0], {...child, notes_summary: "corrected"}]);
   assert.match(refreshed.rows[0].dataset.search, /corrected/);
   assert.doesNotMatch(refreshed.rows[0].dataset.search, /shared-token/);
+});
+
+const issues = {valid: false, findings: [
+  {ref: "osc-nested", severity: "BLOCK", code: "TARGET_NOT_FOUND", message: "Missing logical alias"},
+  {ref: "standalone", severity: "WARN", code: "WARNING", message: "تحقق من الوجهة"},
+  {ref: "revision", severity: "BLOCK", code: "CUE_GROUP_INVALID", message: "Opening"},
+  {ref: "HOUSE", severity: "BLOCK", code: "TARGET_CONFIG_INVALID"},
+]};
+
+function reviewRows(view, mode) {
+  view.controls.cueListReviewFilter.value = mode;
+  view.context.applyCueListFilters();
+  return view.rows.filter(row => !row.hidden).map(row => row.dataset.cueId);
+}
+
+for (const [mode, expected] of Object.entries({
+  block: ["parent", "child", "grandchild"],
+  direct: ["grandchild", "standalone"],
+  child: ["parent", "child"],
+  warn: ["standalone"],
+  all: ["parent", "child", "grandchild", "standalone"],
+})) {
+  test("review by " + mode + " includes exactly the matching rows in execution order", () => {
+    const view = makeView(cues, "A", issues);
+    assert.deepEqual(reviewRows(view, mode), expected);
+    assert.equal(view.evidence.byFinding.size, 2);
+  });
+}
+
+test("review search combines finding code, localized text, state and nested type", () => {
+  const v = makeView(cues, "A", issues);
+  v.controls.cueListSearch.value = "target_not_found";
+  v.controls.cueListTypeFilter.value = "osc";
+  v.controls.cueListEnabledFilter.value = "enabled";
+  assert.deepEqual(reviewRows(v, "block"), ["parent", "grandchild"]);
+  v.controls.cueListSearch.value = "الوجهة";
+  assert.deepEqual(reviewRows(v, "warn"), ["standalone"]);
+  assert.deepEqual(reviewRows(v, "block"), []);
+  assert.equal(v.controls.cueListEmptyResult.hidden, false);
+});
+
+test("review never assigns revision or target names to matching free text", () => {
+  const view = makeView(cues, "A", {valid: false, findings: issues.findings.slice(2)});
+  assert.deepEqual(reviewRows(view, "block"), []);
+  assert.equal(view.evidence.byFinding.size, 0);
+});
+
+test("ambiguous Action IDs never turn into misleading jump links", () => {
+  const duplicate = structuredClone(cues);
+  duplicate[0].actions[0].action_id = "osc-nested";
+  const view = makeView(duplicate, "A", issues);
+  assert.deepEqual(reviewRows(view, "block"), []);
+  assert.equal(view.evidence.byFinding.size, 1);
+});
+
+test("loaded validation findings do not persist or modify the authored Cue model", () => {
+  const original = structuredClone(cues);
+  const view = makeView(cues, "A", issues);
+  reviewRows(view, "direct");
+  const saved = JSON.parse(view.values.get(view.context.cueListFilterKey("A")));
+  assert.equal("review" in saved, false);
+  assert.deepEqual(cues, original);
+  assert.equal(makeView(cues).evidence.available, false);
+  assert.equal(makeView(cues, "A", {valid: true, findings: null}).evidence.available, true);
+});
+
+test("cycles do not make direct findings appear as inherited by their own Cue", () => {
+  const cycle = structuredClone(cues);
+  cycle[2].execution_policy.linked_cue_ids = ["parent"];
+  const view = makeView(cycle, "A", issues);
+  assert.deepEqual(reviewRows(view, "child"), ["parent", "child"]);
+});
+
+test("Runtime review distinguishes missing inventory from absent Cue IDs", () => {
+  const v = makeView(cues);
+  v.rows[0].dataset.review = "listed";
+  v.rows[2].dataset.review = "absent";
+  assert.deepEqual(reviewRows(v, "listed"), ["parent"]);
+  assert.deepEqual(reviewRows(v, "absent"), ["grandchild"]);
+});
+
+test("a shared child can flag two roots, with no unrelated sibling matches", () => {
+  const shared = structuredClone(cues);
+  shared[3].execution_policy.linked_cue_ids = ["grandchild"];
+  const v = makeView(shared, "A", issues);
+  assert.deepEqual(reviewRows(v, "block"), ["parent", "child", "grandchild", "standalone"]);
+  assert.deepEqual(reviewRows(v, "warn"), ["standalone"]);
 });

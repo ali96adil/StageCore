@@ -1041,3 +1041,27 @@ test("comparison accepts the chosen completed session only", async () => {
     assert.equal(controls.sessionComparisonResult.innerHTML, Object.keys(changed).length ? undefined : "chosen");
   }
 });
+
+for (const stage of ["cues", "validation"]) {
+  test("a denied " + stage + " read retires the previous Cue list and review", async () => {
+    const {ctx, state, messages} = operatorFixture("cues", cueRenderer);
+    state.cueRenderGeneration = 0;
+    state.currentRevision = {status: "DRAFT"};
+    state.validation = {valid: true};
+    ctx.content.replaceChildren = () => { ctx.content.innerHTML = ""; };
+    ctx.loadCues = async () => {
+      if (stage === "cues") throw {status: 403};
+      return {cues: [{cue_id: "private"}], revision: {status: "DRAFT"}};
+    };
+    ctx.api = async path => {
+      if (path.endsWith("/validation")) throw {status: 403};
+      return readyRuntime;
+    };
+    await ctx.renderCues();
+    assert.equal(ctx.content.innerHTML, "");
+    assert.equal(state.cues.length, 0);
+    assert.equal(state.validation, null);
+    assert.equal(state.currentRevision, null);
+    assert.equal(messages.length, 1);
+  });
+}

@@ -708,10 +708,37 @@ function cueCapabilityType(capability) {
 
 // Cache only each Cue's own terms for the current render. Reachability and
 // cycle detection remain local to each root, including shared descendants.
-function cueSearchRecord(cue, cuesByID, parents, indexCache = new Map()) {
+// Validation references may also identify Projects, aliases, Outputs and
+// revisions. Only exact, unambiguous Cue and Action IDs identify a row.
+function cueValidationIndex(cues, report) {
+  const owners = new Map();
+  const direct = new Map();
+  const byFinding = new Map();
+  const available = typeof report?.valid === "boolean" &&
+    (Array.isArray(report.findings) || (report.valid && report.findings == null));
+  if (!available) return { available, direct, byFinding };
+  const register = (id, cue) => {
+    if (id) owners.set(id, owners.has(id) ? null : cue);
+  };
+  for (const cue of cues) {
+    register(cue.cue_id, cue);
+    for (const action of cue.actions || []) register(action.action_id, cue);
+  }
+  for (const finding of report.findings || []) {
+    const owner = owners.get(finding.ref);
+    if (!owner || !["BLOCK", "WARN"].includes(finding.severity)) continue;
+    byFinding.set(finding, owner);
+    if (!direct.has(owner.cue_id)) direct.set(owner.cue_id, []);
+    direct.get(owner.cue_id).push(finding);
+  }
+  return { available, direct, byFinding };
+}
+
+function cueSearchRecord(cue, cuesByID, parents, indexCache = new Map(), direct = new Map()) {
   const visited = new Set();
   const actionTypes = new Set();
   const terms = [];
+  const review = new Set();
   const visit = (item) => {
     if (!item || visited.has(item.cue_id)) return;
     visited.add(item.cue_id);
@@ -721,12 +748,18 @@ function cueSearchRecord(cue, cuesByID, parents, indexCache = new Map()) {
       indexCache.set(item, entry);
     }
     terms.push(entry.text);
+    for (const finding of direct.get(item.cue_id) || []) {
+      review.add(finding.severity === "BLOCK" ? "block" : "warn");
+      review.add(item === cue ? "direct" : "child");
+      terms.push(finding.code, finding.message);
+    }
     for (const type of entry.types) actionTypes.add(type);
     entry.links.forEach((childID) => visit(cuesByID.get(childID)));
   };
   visit(cue);
   const sortedTypes = [...actionTypes].sort();
   return {
+    review: [...review].join(" "),
     search: normalizeCueSearch(terms.join(" ")),
     actionTypes: sortedTypes.join(","),
     mixed: sortedTypes.length > 1 || String(cue.cue_type || "").toUpperCase() === "MIXED",
@@ -755,6 +788,8 @@ function applyCueListFilters() {
   const type = el("cueListTypeFilter")?.value || "all";
   const enabled = el("cueListEnabledFilter")?.value || "all";
   const linked = el("cueListLinkedFilter")?.value || "all";
+  // Review evidence expires on reload. Never persist this filter.
+  const review = el("cueListReviewFilter")?.value || "all";
   const filters = { query: el("cueListSearch")?.value || "", type, enabled, linked };
   let visible = 0;
   const rows = [...content.querySelectorAll("tr[data-cue-id]")];
@@ -765,7 +800,8 @@ function applyCueListFilters() {
       : actionTypes.includes(type) || (type === "other" && actionTypes.length === 0));
     const enabledMatches = enabled === "all" || row.dataset.enabled === String(enabled === "enabled");
     const linkedMatches = linked === "all" || row.dataset.linked === String(linked === "linked");
-    const matches = (!query || row.dataset.search.includes(query)) && typeMatches && enabledMatches && linkedMatches;
+    const reviewMatches = review === "all" || (row.dataset.review || "").split(" ").includes(review);
+    const matches = reviewMatches && (!query || row.dataset.search.includes(query)) && typeMatches && enabledMatches && linkedMatches;
     row.hidden = !matches;
     if (matches) visible++;
   });
@@ -774,6 +810,7 @@ function applyCueListFilters() {
   const count = el("cueListCount");
   if (count) count.innerHTML = `<strong>${visible}</strong> / <strong>${rows.length}</strong> Cues shown`;
   saveCueListFilters(state.project.project_id, filters);
+  el("cueListReviewFilter")?.dispatchEvent(new Event("cue-visibility"));
 }
 
 async function renderCues(message = "", messageKind = "success") {
@@ -783,19 +820,30 @@ async function renderCues(message = "", messageKind = "success") {
   const renderGeneration = ++state.cueRenderGeneration;
   const isCurrent = () => state.cueRenderGeneration === renderGeneration &&
     state.page === "cues" && state.csrf === csrf && state.navigation === navigation && state.user === user && state.project?.project_id === projectID;
-  const [payload, runtime] = await Promise.all([
-    loadCues(projectID),
-    api(`/api/v1/projects/${encodedProjectID}/runtime`).catch(() => null),
-  ]);
+  let payload, runtime, validation = null;
+  try {
+    [payload, runtime] = await Promise.all([
+      loadCues(projectID),
+      api(`/api/v1/projects/${encodedProjectID}/runtime`).catch(() => null),
+    ]);
+    if (!isCurrent()) return;
+    if (payload.revision?.status === "DRAFT") {
+      validation = await api(`/api/v1/projects/${encodedProjectID}/validation`).catch(error => {
+        if (error.status === 403) throw error;
+        return null;
+      });
+    }
+  } catch (error) {
+    if (!isCurrent()) return;
+    if (error.status !== 403) throw error;
+    state.cues = [];
+    state.currentRevision = state.validation = null;
+    content.replaceChildren();
+    setMessage(globalMessage, errorMessage(error), "error");
+    return;
+  }
   if (!isCurrent()) return;
   const hasDraft = payload.revision?.status === "DRAFT";
-  let validation = null;
-  if (hasDraft) {
-    try { validation = await api(`/api/v1/projects/${encodedProjectID}/validation`); }
-    catch (_) { validation = null; }
-    if (!isCurrent()) return;
-  }
-
   state.cues = payload.cues || [];
   state.currentRevision = payload.revision || null;
   state.validation = validation;
@@ -810,6 +858,8 @@ async function renderCues(message = "", messageKind = "success") {
   const cuesByID = new Map(state.cues.map((cue) => [cue.cue_id, cue]));
   const searchIndex = new Map();
   const cueFilters = readCueListFilters(state.project.project_id);
+  const evidence = cueValidationIndex(state.cues, validation);
+  const runtimeKnown = hasPublishedSnapshot && Array.isArray(runtime.cues);
 
   content.innerHTML = `
     <div class="page-head">
@@ -822,7 +872,7 @@ async function renderCues(message = "", messageKind = "success") {
       </div>
     </div>
     ${message ? `<div class="message ${cueMessageKind}">${esc(message)}</div>` : ""}
-    ${hasDraft ? renderValidation(validation) : renderNoDraftState(canModify)}
+    ${hasDraft ? renderValidation(validation, evidence.byFinding) : renderNoDraftState(canModify)}
     <section class="card" style="margin-top:14px">
       <div class="section-title-row">
         <div>
@@ -855,8 +905,22 @@ async function renderCues(message = "", messageKind = "success") {
         <label>Linked Cues<select id="cueListLinkedFilter">
           <option value="all">All Cues</option><option value="linked">Groups and linked children</option><option value="standalone">Standalone</option>
         </select></label>
+        <label>Review<select id="cueListReviewFilter" ${!evidence.available && !runtimeKnown ? "disabled" : ""}>
+          <option value="all">All Cues</option>
+          <optgroup label="Draft" ${evidence.available ? "" : "disabled"}>
+            <option value="block">Publish blockers</option>
+            <option value="warn">Draft warnings</option>
+            <option value="direct">Direct findings</option>
+            <option value="child">Linked findings</option>
+          </optgroup>
+          <optgroup label="Runtime" ${runtimeKnown ? "" : "disabled"}>
+            <option value="listed">In Runtime list</option>
+            <option value="absent">Outside Runtime list</option>
+          </optgroup>
+        </select></label>
         <button id="clearCueListFilters" class="button" type="button">Clear filters</button>
       </div>
+      <p class="muted cue-review-help">Review uses Cue and Action IDs, including linked children. Runtime list membership does not verify device readiness or matching edits.</p>
       <p id="cueListCount" class="muted" aria-live="polite" style="margin:10px 0 0">${state.cues.length} / ${state.cues.length} Cues shown</p>
       <p class="muted" style="margin:4px 0 0">Filtering changes this view only; sequence order and the published Snapshot are unchanged.</p>
     </section>
@@ -865,14 +929,20 @@ async function renderCues(message = "", messageKind = "success") {
         <thead role="rowgroup"><tr role="row"><th role="columnheader">Order</th><th role="columnheader">Label</th><th role="columnheader">Name</th><th role="columnheader">Group</th><th role="columnheader">State</th><th role="columnheader">Actions</th><th role="columnheader">Controls</th></tr></thead>
         <tbody role="rowgroup">
           ${state.cues.length ? state.cues.map((cue, index) => {
-            const record = cueSearchRecord(cue, cuesByID, cueParents, searchIndex);
+            const record = cueSearchRecord(cue, cuesByID, cueParents, searchIndex, evidence.direct);
+            const membership = runtimeKnown ? (runtimeCuesByID.has(cue.cue_id) ? "listed" : "absent") : "";
+            const review = record.review.split(" ");
             return `
-            <tr role="row" class="${cueRelationshipClass(cue, cueParents)}" data-cue-id="${esc(cue.cue_id)}" data-search="${esc(record.search)}" data-action-types="${esc(record.actionTypes)}" data-mixed="${record.mixed}" data-enabled="${cue.enabled}" data-linked="${record.linked}">
+            <tr role="row" class="${cueRelationshipClass(cue, cueParents)}" data-cue-id="${esc(cue.cue_id)}" data-search="${esc(record.search)}" data-action-types="${esc(record.actionTypes)}" data-mixed="${record.mixed}" data-enabled="${cue.enabled}" data-linked="${record.linked}" data-review="${record.review} ${membership}">
               <td role="cell" data-label="Order">${esc(cue.order_index)}</td>
               <td role="cell" class="cue-label-cell" data-label="Label" data-cue-color="${cueColor(cue)}">${esc(cue.display_label || "—")}</td>
               <td role="cell" data-label="Name"><strong>${esc(cue.name)}</strong><br><small class="muted">${esc(cue.criticality)}${Number(cuePolicyObject(cue).start_delay_ms || 0) > 0 ? " · Start Delay " + esc(Number(cuePolicyObject(cue).start_delay_ms) / 1000) + " s" : ""}</small></td>
               <td role="cell" class="cue-link-cell" data-label="Group">${renderCueRelationship(cue, state.cues, cueParents) || `<span class="cue-link-none">—</span>`}</td>
-              <td role="cell" data-label="State">${pill(cue.enabled ? "ENABLED" : "DISABLED", cue.enabled ? "good" : "neutral")}</td>
+              <td role="cell" data-label="State">${pill(cue.enabled ? "ENABLED" : "DISABLED", cue.enabled ? "good" : "neutral")}
+                ${review.includes("block") ? pill("Publish blocker", "bad") : ""}
+                ${review.includes("warn") ? pill("Draft warning", "warn") : ""}
+                ${review.includes("child") ? pill("Linked findings", "neutral") : ""}
+              </td>
               <td role="cell" data-label="Actions">${esc(cue.actions?.length || 0)}</td>
               <td role="cell" data-label="Controls"><div class="row-actions">
                 ${canControl ? `<button class="button primary cue-test" data-id="${esc(cue.cue_id)}" ${!runtimeCuesByID.has(cue.cue_id) || runtimeMode === "SHOW" || runtimeBlackout ? "disabled" : ""} type="button">Test Cue</button>` : ""}
@@ -907,15 +977,27 @@ async function renderCues(message = "", messageKind = "success") {
   el("cueListTypeFilter").addEventListener("change", applyCueListFilters);
   el("cueListEnabledFilter").addEventListener("change", applyCueListFilters);
   el("cueListLinkedFilter").addEventListener("change", applyCueListFilters);
+  el("cueListReviewFilter").addEventListener("change", applyCueListFilters);
   el("clearCueListFilters").addEventListener("click", () => {
     el("cueListSearch").value = "";
     el("cueListTypeFilter").value = "all";
     el("cueListEnabledFilter").value = "all";
     el("cueListLinkedFilter").value = "all";
+    el("cueListReviewFilter").value = "all";
     applyCueListFilters();
     el("cueListSearch").focus();
   });
   applyCueListFilters();
+  content.querySelectorAll(".cue-finding-link").forEach(button => button.addEventListener("click", () => {
+    if (!isCurrent() || !button.isConnected) return;
+    const row = [...content.querySelectorAll("tr[data-cue-id]")].find(item => item.dataset.cueId === button.dataset.id);
+    if (!row) return;
+    if (row.hidden) el("clearCueListFilters").click();
+    const inspector = row.querySelector(".cue-inspector");
+    if (inspector) inspector.open = true;
+    row.scrollIntoView({block: "center"});
+    (inspector?.querySelector("summary") || row.querySelector("button"))?.focus({preventScroll: true});
+  }));
   content.querySelectorAll(".cue-test").forEach((button) => button.addEventListener("click", () => testCueFromWorkspace(button.dataset.id)));
   content.querySelectorAll(".cue-edit").forEach((button) => button.addEventListener("click", () => openCueEditor(cueByID(button.dataset.id))));
   content.querySelectorAll(".cue-toggle").forEach((button) => button.addEventListener("click", () => toggleCue(button.dataset.id)));
@@ -1070,12 +1152,17 @@ function renderNoDraftState(canModify) {
   </section>`;
 }
 
-function renderValidation(report) {
+function renderValidation(report, owners = new Map()) {
   if (!report) return `<section class="card"><strong>Validation unavailable</strong></section>`;
   const kind = report.valid ? "good" : "bad";
   return `<section class="card">
     <div class="section-title-row"><div><h3>Draft validation</h3><p class="muted">Publish blockers are evaluated by the Hub.</p></div>${pill(report.valid ? "PASS" : "BLOCK", kind)}</div>
-    ${report.findings?.length ? `<ul class="validation-list">${report.findings.map((finding) => `<li class="validation-item"><strong>${esc(finding.code || finding.severity || "Finding")}</strong>${esc(finding.message || "Validation finding")}</li>`).join("")}</ul>` : `<p class="muted">No blocking findings.</p>`}
+    ${report.findings?.length ? `<ul class="validation-list">${report.findings.map((finding) => {
+      const cue = owners.get(finding);
+      return `<li class="validation-item"><strong>${esc(finding.code || finding.severity || "Finding")}</strong>${esc(finding.message || "Validation finding")}
+        ${cue ? `<button type="button" class="button ghost cue-finding-link" data-id="${esc(cue.cue_id)}"><span>Inspect Cue</span> · ${esc(cue.display_label || cue.name || cue.cue_id)}</button>` : ""}
+      </li>`;
+    }).join("")}</ul>` : `<p class="muted">No blocking findings.</p>`}
   </section>`;
 }
 
@@ -1497,13 +1584,19 @@ async function createCueDraft() {
 async function validateDraft() {
   const viewCurrent = captureOperatorView("cues");
   if (!viewCurrent()) return;
+  const generation = state.cueRenderGeneration;
   try {
     const validation = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/validation`);
-    if (!viewCurrent()) return;
-    state.validation = validation;
-    await renderCues(state.validation.valid ? "Draft validation passed." : "Draft contains blocking validation findings.");
+    if (!viewCurrent() || generation !== state.cueRenderGeneration) return;
+    await renderCues(validation.valid ? "Draft validation passed." : "Draft contains blocking validation findings.",
+      validation.valid ? "success" : "warn");
   } catch (error) {
     if (!viewCurrent()) return;
+    if (error.status === 403 && generation === state.cueRenderGeneration) {
+      state.cues = [];
+      state.currentRevision = state.validation = null;
+      content.replaceChildren();
+    }
     setMessage(globalMessage, errorMessage(error), "error");
   }
 }

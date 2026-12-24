@@ -2205,6 +2205,7 @@
     const viewCurrent = captureOperatorView("cues");
     const details = document.createElement("details");
     const title = document.createElement("summary");
+    details.classList.add("cue-inspector");
     title.textContent = tr("فاحص الكيو · تشغيل جاف", "Cue Inspector · Dry-run");
     details.append(title);
     details.addEventListener("toggle", () => {
@@ -2227,6 +2228,7 @@
       const moveSelection = (offset) => {
         const rows = Array.from(content.querySelectorAll("tr[data-cue-id]")).filter((row) => !row.hidden);
         const index = rows.findIndex((row) => row.dataset.cueId === cue.cue_id);
+        if (index < 0 || !viewCurrent()) return;
         const target = rows[index + offset];
         const targetDetails = target?.querySelector("details");
         const targetSummary = targetDetails?.querySelector("summary");
@@ -2268,16 +2270,15 @@
         "الكيوهات المرتبطة تبدأ بالتوازي؛ تأخير بدء كل كيو محسوب من GO وليس من انتهاء الكيو السابق.",
         "Linked Cues start concurrently; each Cue start delay is measured from GO, not from the previous Cue completing."
       ));
-      const refs = new Set();
       for (const { cue: member, delay, actions } of plan.group) {
-        refs.add(member.cue_id);
         line(details, "strong", [member.display_label, member.name,
           tr("بدء من GO + ", "Start from GO + ") + delay + " ms"].filter(Boolean).join(" · "));
         if (member.notes_summary) line(details, "p", member.notes_summary);
+        for (const finding of findings.get(member.cue_id) || []) {
+          line(details, "p", [finding.severity, finding.code, finding.message].filter(Boolean).join(" · "));
+        }
         const list = document.createElement("ol");
         for (const action of actions) {
-          refs.add(action.action_id);
-          refs.add(action.target_ref);
           const delay = action.timeout_policy?.start_delay_ms || 0;
           const timeout = action.timeout_policy?.timeout_ms;
           const errorPolicy = action.error_policy || {};
@@ -2299,11 +2300,6 @@
           "multiple-parents": tr("الكيو مرتبط بأكثر من كيو أب", "Cue is linked by more than one parent"),
         };
         line(details, "p", labels[kind] + " · " + id);
-      }
-      for (const finding of findings) {
-        if (finding.ref && refs.has(finding.ref)) {
-          line(details, "p", [finding.severity, finding.code, finding.message].filter(Boolean).join(" · "));
-        }
       }
       const scenarioPanel = document.createElement("section");
       scenarioPanel.className = "cue-inspection-scenario";
@@ -2553,8 +2549,11 @@
 
   function refreshCueInspectorNavigation() {
     const rows = Array.from(content.querySelectorAll("tr[data-cue-id]")).filter((row) => !row.hidden);
-    rows.forEach((row, index) => {
-      const buttons = row.querySelectorAll(".cue-inspection-navigation button");
+    const positions = new Map(rows.map((row, index) => [row, index]));
+    content.querySelectorAll(".cue-inspection-navigation").forEach(nav => {
+      const index = positions.get(nav.closest("tr[data-cue-id]"));
+      if (index === undefined) return;
+      const buttons = nav.querySelectorAll("button");
       if (buttons.length !== 2) return;
       buttons[0].disabled = index === 0;
       buttons[1].disabled = index === rows.length - 1;
@@ -2566,6 +2565,7 @@
     const tbody = tableWrap?.querySelector("tbody");
     if (!tbody || tableWrap.dataset.cueStudioEnhanced === "true") return;
     tableWrap.dataset.cueStudioEnhanced = "true";
+    pick("cueListReviewFilter")?.addEventListener("cue-visibility", refreshCueInspectorNavigation);
     if (state.currentRevision?.status === "DRAFT" && canEdit()) {
       const historyToolbar = document.createElement("section");
       historyToolbar.id = "sc009ProjectDraftHistory";
@@ -2638,6 +2638,7 @@
     }
     const rows = Array.from(tbody.querySelectorAll("tr"));
     const cues = state.cues || [];
+    const findings = cueValidationIndex(cues, state.validation).direct;
     const classify = (cue) => {
       const types = new Set((cue?.actions || []).map((a) => {
         const cap = a.capability_key || "";
@@ -2656,7 +2657,7 @@
       if (!cue) return;
       const cell = row.children[5];
       if (!cell) return;
-      cell.append(cueInspector(cue, cues, state.project.project_id, state.validation?.findings || []));
+      cell.append(cueInspector(cue, cues, state.project.project_id, findings));
 
       const types = Array.from(classify(cue)).slice(0, 3);
       const badges = document.createElement("div");

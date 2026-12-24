@@ -5,9 +5,13 @@
   let offlineRecoveryRequests = 0;
   let confirmationRequests = 0;
   window.confirm = () => { confirmationRequests++; return true; };
+  let validationFixture;
   const browserFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
     const url = String(args[0]);
+    if (validationFixture && url.endsWith("/validation")) {
+      return new Response(JSON.stringify(validationFixture), {status: 200});
+    }
     if (localStorage.getItem("stagecore_test_offline_recovery") === "1" && url.includes("/cue-editor-recovery")) {
       offlineRecoveryRequests++;
       requestTrace.push(`${url} → simulated offline`);
@@ -455,6 +459,41 @@
     await waitForStable(() => document.querySelectorAll("#content .sc008-type-badge").length >= 6 &&
       linkedChainRows().length === 3 && linkedChainRows().every((row) => row.querySelector(".cue-link-cell")),
     "Cue Studio Mixed Cue badges and linked-chain rows");
+
+    // A controlled validation response exercises row attribution independently
+    // of the capability registry available to this isolated browser fixture.
+    const leafAction = state.cues.find(cue => cue.cue_id === leafID).actions[0].action_id;
+    validationFixture = {valid: false, findings: [
+      {severity: "BLOCK", ref: leafAction, code: "TARGET_NOT_FOUND", message: "Missing test alias"},
+      {severity: "BLOCK", ref: "revision", code: "CUE_GROUP_INVALID", message: "Project finding"},
+    ]};
+    await renderCues();
+    validationFixture = null;
+    const reviewFilter = document.getElementById("cueListReviewFilter");
+    const changeReview = value => {
+      reviewFilter.value = value;
+      reviewFilter.dispatchEvent(new Event("change", {bubbles: true}));
+      return [...document.querySelectorAll("#content tr[data-cue-id]")].filter(row => !row.hidden);
+    };
+    const blocked = changeReview("block");
+    if (blocked.length !== 3 || !blocked.every(row => createdIDs.includes(row.dataset.cueId))) {
+      throw new Error("Nested Draft blocker did not reach exactly the linked Cue chain");
+    }
+    const affected = changeReview("child");
+    if (affected.length !== 2 || affected.some(row => row.dataset.cueId === leafID)) throw new Error("Indirect finding filter failed");
+    const links = document.querySelectorAll(".cue-finding-link");
+    if (links.length !== 1 || links[0].dataset.id !== leafID) throw new Error("Validation row attributed to the wrong Cue");
+    links[0].click();
+    const leafRow = blocked.find(row => row.dataset.cueId === leafID);
+    await waitFor(() => !leafRow.hidden && leafRow.querySelector(".cue-inspector")?.open &&
+      leafRow.querySelector(".cue-inspection-navigation"), "opening hidden validation target");
+    const navButtons = leafRow.querySelectorAll(".cue-inspection-navigation button");
+    const direct = changeReview("direct");
+    if (direct.length !== 1 || direct[0] !== leafRow || navButtons.length !== 2 ||
+        !navButtons[0].disabled || !navButtons[1].disabled) throw new Error("Filtered Inspector boundaries are stale");
+    changeReview("all");
+    if (navButtons[1].disabled) throw new Error("Clearing review did not restore Inspector navigation");
+    await renderCues();
 
     const allCueRows = [...document.querySelectorAll("#content tr[data-cue-id]")];
     const originalCueOrder = allCueRows.map((row) => row.dataset.cueId);
