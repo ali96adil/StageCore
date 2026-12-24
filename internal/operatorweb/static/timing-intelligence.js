@@ -75,7 +75,9 @@ const f028Copy = {
   "timing.calculate": { en: "Calculate section", "ar-IQ": "حساب المقطع" },
   "timing.clear": { en: "Clear", "ar-IQ": "مسح" },
   "timing.section_withheld": { en: "Not enough contiguous trusted rehearsal evidence for this section.", "ar-IQ": "لا توجد أدلة كافية من بروفات موثوقة ومتواصلة لهذا المقطع." },
-  "timing.saved": { en: "Training selection updated.", "ar-IQ": "تم تحديث اختيار بيانات التدريب." },
+  "timing.changed": { en: "Rehearsal data changed. Refresh the review.", "ar-IQ": "تغيّرت بيانات البروفة. حدّث المراجعة." },
+  "timing.empty_segments": { en: "No recorded points to review.", "ar-IQ": "ماكو نقاط مسجّلة للمراجعة." },
+  "timing.saved": { en: "Timing settings updated.", "ar-IQ": "تم تحديث إعدادات التوقيت." },
   "timing.partial_truth": { en: "Partial rehearsals contribute only intervals that were actually observed; missing intervals are never invented.", "ar-IQ": "تساهم البروفات الجزئية فقط بالفترات التي تمت مشاهدتها فعلياً، ولا يتم اختراع الفترات المفقودة أبداً." },
 };
 
@@ -237,16 +239,23 @@ function f028SectionCard(report, cues, selectedFrom = "", selectedTo = "") {
   </section>`;
 }
 
-async function f028ReviewSegments(button, projectID, refresh) {
+async function f028ReviewSegments(button, candidate, projectID, current, save) {
   const container = button.parentElement.querySelector(".timing-segment-editor");
-  const project = encodeURIComponent(projectID);
-  const session = encodeURIComponent(button.dataset.sessionId);
-  const base = `/api/v1/projects/${project}/timing-intelligence`;
-  const { report } = await api(`${base}?review_session_id=${session}`);
-  if (!container.isConnected || state.project?.project_id !== projectID) return;
+  const session = encodeURIComponent(candidate.session_id);
+  const base = `/api/v1/projects/${encodeURIComponent(projectID)}/timing-intelligence`;
+  // Reopening review retires the previous controls even if the new read fails.
+  container.replaceChildren();
+  const { report } = await api(`${base}?review_session_id=${session}&session_id=${session}`);
+  if (!current() || !container.isConnected) return;
+  if (report.project_id !== projectID || report.runtime_snapshot_id !== candidate.runtime_snapshot_id ||
+      !report.sessions?.some(item => item.session_id === candidate.session_id && item.eligible &&
+        item.runtime_snapshot_id === candidate.runtime_snapshot_id)) throw new Error(f028T("timing.changed"));
   const review = report.segment_review;
   const points = review?.points || [];
-  if (!points.length) return;
+  if (!points.length) {
+    container.textContent = f028T("timing.empty_segments");
+    return;
+  }
   const labels = new Map(points.map((point, index) => [point.sequence, `${index + 1} · ${point.cue_name}`]));
   const options = points.map((point) => `<option value="${esc(point.sequence)}">${esc(labels.get(point.sequence))}</option>`).join("");
   container.innerHTML = `
@@ -261,16 +270,10 @@ async function f028ReviewSegments(button, projectID, refresh) {
   const updateBounds = () => { submit.disabled = Number(first.value) > Number(last.value); };
   first.addEventListener("change", updateBounds);
   last.addEventListener("change", updateBounds);
-  const setSegment = async (control, first, last, excluded) => {
-    if (state.project?.project_id !== projectID) return;
-    control.disabled = true;
-    try {
-      await api(`${base}/sessions/${session}`, { method: "PUT", json: { segment: { first, last, excluded } } });
-      if (state.project?.project_id === projectID) await refresh();
-    } catch (error) {
-      control.disabled = false;
-      setMessage(globalMessage, errorMessage(error), "error");
-    }
+  const setSegment = (control, first, last, excluded) => {
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first > last) return;
+    if (excluded && (!labels.has(first) || !labels.has(last))) return;
+    return save(control, candidate, { segment: { first, last, excluded } });
   };
   submit.onclick = () => setSegment(submit, Number(first.value), Number(last.value), true);
   container.querySelectorAll("[data-segment-restore]").forEach((restore) => {
@@ -287,10 +290,12 @@ async function renderTimingIntelligenceWorkspace(sectionFrom = "", sectionTo = "
   const generation = ++f028RenderGeneration;
   const reviewUser = state.user;
   const reviewProjectID = state.project.project_id;
-  const isCurrentReview = () => generation === f028RenderGeneration &&
-    state.user === reviewUser &&
-    state.project?.project_id === reviewProjectID && state.page === "timing";
   setPage("timing");
+  const { csrf, navigation } = state;
+  const isCurrentReview = () => generation === f028RenderGeneration &&
+    state.user === reviewUser && state.csrf === csrf && state.navigation === navigation &&
+    state.project?.project_id === reviewProjectID && state.page === "timing";
+  content.replaceChildren();
   setMessage(globalMessage, "");
   f028UpdateNav();
 
@@ -301,10 +306,11 @@ async function renderTimingIntelligenceWorkspace(sectionFrom = "", sectionTo = "
       f028LoadReport(sectionFrom, sectionTo),
       api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/cues`),
     ]);
+    if (report.project_id !== reviewProjectID) throw new Error(f028T("timing.changed"));
   } catch (error) {
     if (!isCurrentReview()) return;
     content.innerHTML = `<div class="page-head"><div><p class="eyebrow">${esc(f028T("timing.eyebrow"))}</p><h1>${esc(f028T("timing.title"))}</h1><p>${esc(f028T("timing.subtitle"))}</p></div><button id="timingRefresh" class="button" type="button">${esc(f028T("timing.refresh"))}</button></div><section class="card"><div class="empty">${esc(error.status === 404 ? f028T("timing.no_snapshot") : errorMessage(error))}</div></section>`;
-    el("timingRefresh")?.addEventListener("click", () => renderTimingIntelligenceWorkspace());
+    el("timingRefresh")?.addEventListener("click", () => isCurrentReview() && renderTimingIntelligenceWorkspace(sectionFrom, sectionTo));
     return;
   }
 
@@ -333,79 +339,80 @@ async function renderTimingIntelligenceWorkspace(sectionFrom = "", sectionTo = "
   const toSelect = el("timingSectionTo");
   if (fromSelect) fromSelect.value = sectionFrom;
   if (toSelect) toSelect.value = sectionTo;
-  el("timingRefresh")?.addEventListener("click", () => renderTimingIntelligenceWorkspace(sectionFrom, sectionTo));
-  el("timingLeadSeconds")?.addEventListener("change", () => {
-    const value = Math.max(0, Math.min(3600, Number(el("timingLeadSeconds").value || 30)));
+  // One mutation per displayed report. After an uncertain response, read
+  // the Hub again without replaying the request or guessing the stored value.
+  let saving = false;
+  const ready = () => isCurrentReview() && !saving;
+  const refresh = () => ready() && renderTimingIntelligenceWorkspace(sectionFrom, sectionTo);
+  const candidateFor = control => (report.sessions || []).find(item => item.session_id === control.dataset.sessionId);
+  const editable = control => ready() && control.isConnected && !control.disabled && f028CanEditSelection();
+  const save = async (control, candidate, json) => {
+    if (!editable(control)) return;
+    saving = true;
+    content.querySelectorAll("button, select, input").forEach(item => { item.disabled = true; });
+    let failure;
+    try {
+      await api(`/api/v1/projects/${encodeURIComponent(reviewProjectID)}/timing-intelligence/sessions/${encodeURIComponent(candidate.session_id)}`, {
+        method: "PUT", json,
+      });
+    } catch (error) {
+      failure = error;
+    }
+    if (!isCurrentReview() || !control.isConnected) return;
+    const reload = renderTimingIntelligenceWorkspace(sectionFrom, sectionTo);
+    setMessage(globalMessage, failure ? errorMessage(failure) : f028T("timing.saved"), failure ? "error" : "success");
+    await reload;
+  };
+  el("timingRefresh")?.addEventListener("click", refresh);
+  el("timingLeadSeconds")?.addEventListener("change", event => {
+    if (!ready()) return;
+    const value = Math.max(0, Math.min(3600, Number(event.target.value || 30)));
     localStorage.setItem("stagecore_timing_note_lead_seconds", String(Math.round(value)));
-    renderTimingIntelligenceWorkspace(sectionFrom, sectionTo).catch((error) => setMessage(globalMessage, errorMessage(error), "error"));
+    return refresh();
   });
   el("timingSectionCalculate")?.addEventListener("click", () => {
+    if (!ready()) return;
     const from = fromSelect.value;
     const to = toSelect.value;
-    if (!from || !to || from === to) return;
-    renderTimingIntelligenceWorkspace(from, to).catch((error) => setMessage(globalMessage, errorMessage(error), "error"));
+    if (from && to && from !== to) return renderTimingIntelligenceWorkspace(from, to);
   });
-  el("timingSectionClear")?.addEventListener("click", () => renderTimingIntelligenceWorkspace().catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
+  el("timingSectionClear")?.addEventListener("click", () => ready() && renderTimingIntelligenceWorkspace());
 
-  content.querySelectorAll(".timing-segment-review").forEach((button) => {
+  content.querySelectorAll(".timing-segment-review").forEach(button => {
     button.onclick = async () => {
+      const candidate = candidateFor(button);
+      if (!editable(button) || !candidate?.eligible) return;
       button.disabled = true;
       try {
-        await f028ReviewSegments(button, report.project_id, () => renderTimingIntelligenceWorkspace(sectionFrom, sectionTo));
+        await f028ReviewSegments(button, candidate, reviewProjectID, ready, save);
       } catch (error) {
+        if (!ready()) return;
+        if ([401, 403, 404, 409].includes(error.status)) refresh();
         setMessage(globalMessage, errorMessage(error), "error");
       } finally {
-        button.disabled = false;
+        if (ready()) button.disabled = false;
       }
     };
   });
 
-  content.querySelectorAll(".timing-capture-toggle").forEach((button) => {
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      try {
-        await api(`/api/v1/projects/${encodeURIComponent(report.project_id)}/timing-intelligence/sessions/${encodeURIComponent(button.dataset.sessionId)}`, {
-          method: "PUT", json: { paused: button.dataset.paused !== "true" },
-        });
-        if (state.project?.project_id === report.project_id) {
-          await renderTimingIntelligenceWorkspace(sectionFrom, sectionTo);
-        }
-      } catch (error) {
-        button.disabled = false;
-        setMessage(globalMessage, errorMessage(error), "error");
-      }
+  content.querySelectorAll(".timing-capture-toggle").forEach(button => {
+    button.addEventListener("click", () => {
+      const candidate = candidateFor(button);
+      if (candidate?.lifecycle_state === "ACTIVE") return save(button, candidate, { paused: !candidate.capture_paused });
     });
   });
 
-  content.querySelectorAll(".timing-selection").forEach((select) => {
-    select.addEventListener("change", async () => {
-      const candidate = (report.sessions || []).find((item) => item.session_id === select.dataset.sessionId);
-      const user = state.user;
-      const current = () => select.isConnected && state.user === user && state.project?.project_id === report.project_id && state.page === "timing";
-      if (!candidate || !current()) return;
+  content.querySelectorAll(".timing-selection").forEach(select => {
+    select.addEventListener("change", () => {
+      const candidate = candidateFor(select);
+      if (!candidate || !editable(select)) return;
       const previous = candidate.selection_mode;
+      if (select.value === previous) return;
       if (previous === "INCLUDE" && select.value !== previous && !window.confirm(f028T("timing.confirm_revoke"))) {
         select.value = previous;
         return;
       }
-      select.disabled = true;
-      try {
-        await api(`/api/v1/projects/${encodeURIComponent(report.project_id)}/timing-intelligence/sessions/${encodeURIComponent(candidate.session_id)}`, {
-          method: "PUT", json: { mode: select.value, review: { runtime_snapshot_id: candidate.runtime_snapshot_id, mode: previous } },
-        });
-        if (!current()) return;
-        setMessage(globalMessage, f028T("timing.saved"), "success");
-        await renderTimingIntelligenceWorkspace(sectionFrom, sectionTo);
-      } catch (error) {
-        if (!current()) return;
-        setMessage(globalMessage, errorMessage(error), "error");
-        if (error.status === 409 || error.status === 403) {
-          await renderTimingIntelligenceWorkspace(sectionFrom, sectionTo);
-          return;
-        }
-        select.value = previous;
-        select.disabled = false;
-      }
+      return save(select, candidate, { mode: select.value, review: { runtime_snapshot_id: candidate.runtime_snapshot_id, mode: previous } });
     });
   });
 }

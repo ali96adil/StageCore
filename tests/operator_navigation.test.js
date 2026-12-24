@@ -939,3 +939,105 @@ test("A Project switch clears old runtime and editor state, while renaming prese
   assert.equal(state.runtimePreflight, null);
   assert.equal(state.showSessionActive, false);
 });
+
+function sessionFixture() {
+  const code = section(memorySource, "function beginSessionMemoryRead(", "async function loadNoteChoices(");
+  const fixture = operatorFixture("sessions", code);
+  const {ctx} = fixture;
+  const controls = {};
+  const exports = [];
+  Object.assign(ctx, {
+    el: id => id === "rehearsalApproval" ? null : (controls[id] ??= {addEventListener(type, fn) { this[type] = fn; }}),
+    document: {documentElement: {lang: "en"}}, esc: String, fmtDate: String,
+    memoryKind: String, pill: String, sessionEventTimelineMarkup: () => "", cueTraceCard: String,
+    sessionComparisonMarkup: (...args) => args[3].name, downloadSessionTrace: session => exports.push(session.session_id),
+  });
+  return {...fixture, controls, exports};
+}
+
+const completedSession = {session_id: "B", project_id: "A", session_type: "SHOW", ended_at: 1, status: "COMPLETED"};
+
+test("a retired trace cannot export, compare or reopen history while another trace loads", async () => {
+  const {ctx, calls, controls, exports, pending} = sessionFixture();
+  const first = ctx.renderSessionDetail("B");
+  pending.resolve({session: completedSession});
+  await first;
+  controls.exportSessionTrace.click();
+  const next = deferred();
+  ctx.api = path => { calls.push({path}); return next.promise; };
+  const second = ctx.renderSessionDetail("C");
+  controls.exportSessionTrace.click();
+  controls.prepareSessionCompare.click();
+  controls.backSessions.click();
+  controls.sessionEventCategory.change({target: {value: "safety"}});
+  assert.deepEqual(exports, ["B"]);
+  assert.equal(calls.length, 2);
+  next.resolve({session: {...completedSession, session_id: "C"}});
+  await second;
+  assert.match(ctx.content.innerHTML, /Session C/);
+});
+
+test("a denied session detail removes the trace and offers a scoped retry", async () => {
+  const {ctx, pending, controls, messages, state} = sessionFixture();
+  const opening = ctx.renderSessionDetail("B");
+  pending.reject(new Error("denied"));
+  await opening;
+  assert.match(ctx.content.innerHTML, /retrySessions/);
+  assert.match(messages[0], /denied/);
+  state.navigation = {};
+  assert.equal(controls.retrySessions.click(), false);
+});
+
+test("an expired session detail error cannot clear the next project", async () => {
+  const {ctx, pending, messages, state} = sessionFixture();
+  const opening = ctx.renderSessionDetail("B");
+  state.project.project_id = "C";
+  ctx.content.innerHTML = "other project";
+  pending.reject(new Error("late denial"));
+  await opening;
+  assert.equal(ctx.content.innerHTML, "other project");
+  assert.deepEqual(messages, []);
+});
+
+test("a trace response must match both the requested session and project", async () => {
+  for (const changed of [{session_id: "C"}, {project_id: "C"}]) {
+    const {ctx, pending} = sessionFixture();
+    const opening = ctx.renderSessionDetail("B");
+    pending.resolve({session: {...completedSession, name: "wrong trace", ...changed}});
+    await opening;
+    assert.doesNotMatch(ctx.content.innerHTML, /wrong trace/);
+    assert.match(ctx.content.innerHTML, /retrySessions/);
+  }
+});
+
+test("preparing a new comparison retires both the old list and outstanding detail", async () => {
+  const {ctx, controls, pending} = sessionFixture();
+  const first = deferred();
+  const prepare = () => ctx.prepareSessionComparison({session_id: "primary", session_type: "SHOW"}, [], [], "A", () => true);
+  ctx.loadSessions = () => first.promise;
+  const stale = prepare();
+  ctx.loadSessions = async () => [completedSession];
+  await prepare();
+  first.resolve([{...completedSession, name: "stale list"}]);
+  await stale;
+  assert.doesNotMatch(controls.sessionComparisonPanel.innerHTML, /stale list/);
+  controls.sessionComparisonChoice.value = "B";
+  const detail = controls.sessionComparisonChoice.change();
+  await prepare();
+  pending.resolve({session: {...completedSession, name: "stale detail"}});
+  await detail;
+  assert.equal(controls.sessionComparisonResult.innerHTML, undefined);
+});
+
+test("comparison accepts the chosen completed session only", async () => {
+  for (const changed of [{}, {status: "ACTIVE"}, {project_id: "other"}, {session_type: "REHEARSAL"}, {session_id: "C"}]) {
+    const {ctx, controls, pending} = sessionFixture();
+    ctx.loadSessions = async () => [completedSession];
+    await ctx.prepareSessionComparison({session_id: "primary", session_type: "SHOW"}, [], [], "A", () => true);
+    controls.sessionComparisonChoice.value = "B";
+    const detail = controls.sessionComparisonChoice.change();
+    pending.resolve({session: {...completedSession, name: "chosen", ...changed}});
+    await detail;
+    assert.equal(controls.sessionComparisonResult.innerHTML, Object.keys(changed).length ? undefined : "chosen");
+  }
+});

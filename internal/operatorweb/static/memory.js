@@ -21,7 +21,9 @@ async function loadSessions() {
 
 async function renderSessions() {
   const current = beginSessionMemoryRead();
-  const sessions = await loadSessions();
+  let sessions;
+  try { sessions = await loadSessions(); }
+  catch (error) { return sessionReadFailed(current, error); }
   if (!current()) return;
   content.innerHTML = `
     <div class="page-head">
@@ -43,9 +45,9 @@ async function renderSessions() {
           <div class="toolbar" style="margin-top:12px"><button class="button open-session-trace" data-session-id="${esc(session.session_id)}" type="button">Open execution trace</button></div>
         </article>`).join("") : `<div class="empty">No rehearsal or show Sessions yet.</div>`}
     </div>`;
-  el("refreshSessions").addEventListener("click", () => renderSessions().catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
+  el("refreshSessions").addEventListener("click", () => current() && renderSessions());
   content.querySelectorAll(".open-session-trace").forEach((button) => {
-    button.addEventListener("click", () => renderSessionDetail(button.dataset.sessionId).catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
+    button.addEventListener("click", () => current() && renderSessionDetail(button.dataset.sessionId));
   });
 }
 
@@ -318,18 +320,23 @@ function downloadSessionTrace(session, cues, events) {
 }
 
 async function renderRehearsalApproval(container, projectID, session) {
-  const {user, csrf, navigation} = state;
+  const {user, csrf, navigation, sessionMemoryRequest} = state;
   // The same approval card may refresh twice before its first read returns.
   // Only the newest request may render or submit a selection.
   const requestToken = {};
   container.stagecoreApprovalRequest = requestToken;
   const current = () => container.stagecoreApprovalRequest === requestToken &&
-    container.isConnected && state.user === user && state.csrf === csrf && state.navigation === navigation &&
+    container.isConnected && state.sessionMemoryRequest === sessionMemoryRequest && state.user === user && state.csrf === csrf && state.navigation === navigation &&
     state.project?.project_id === projectID && state.page === "sessions";
   const base = `/api/v1/projects/${encodeURIComponent(projectID)}/timing-intelligence`;
   try {
     const { report } = await api(`${base}?runtime_snapshot_id=${encodeURIComponent(session.runtime_snapshot_id)}&session_id=${encodeURIComponent(session.session_id)}`);
     if (!current()) return;
+    if ((report.project_id && report.project_id !== projectID) ||
+        (report.runtime_snapshot_id && report.runtime_snapshot_id !== session.runtime_snapshot_id)) {
+      container.textContent = f028T("timing.changed");
+      return;
+    }
     const candidate = (report.sessions || []).find((item) => item.session_id === session.session_id && item.runtime_snapshot_id === session.runtime_snapshot_id);
     if (!candidate) {
       container.textContent = "No timing approval record is available for this rehearsal.";
@@ -343,9 +350,10 @@ async function renderRehearsalApproval(container, projectID, session) {
       </select></label>` : `<p>Selection: ${esc(candidate.selection_mode)}</p>`}`;
     const select = container.querySelector("select");
     if (!select) return;
+    select.disabled = false;
     select.value = candidate.selection_mode;
     select.addEventListener("change", async () => {
-      if (!current()) return;
+      if (!current() || select.disabled || !f028CanEditSelection() || select.value === candidate.selection_mode) return;
       if (candidate.selection_mode === "INCLUDE" && !window.confirm(f028T("timing.confirm_revoke"))) {
         select.value = candidate.selection_mode;
         return;
@@ -357,12 +365,8 @@ async function renderRehearsalApproval(container, projectID, session) {
       } catch (error) {
         if (!current()) return;
         setMessage(globalMessage, errorMessage(error), "error");
-        if (error.status === 409 || error.status === 403) {
-          await renderRehearsalApproval(container, projectID, session);
-          return;
-        }
-        select.value = candidate.selection_mode;
-        select.disabled = false;
+        // A lost response can follow a committed approval. Read back once.
+        await renderRehearsalApproval(container, projectID, session);
       }
     });
   } catch (error) {
@@ -375,17 +379,31 @@ function beginSessionMemoryRead() {
   const {csrf, navigation} = state;
   const request = { user: state.user, projectID: state.project.project_id };
   state.sessionMemoryRequest = request;
+  content.textContent = "";
   return () => state.csrf === csrf && state.navigation === navigation &&
     state.sessionMemoryRequest === request && state.user === request.user &&
     state.project?.project_id === request.projectID && state.page === "sessions";
 }
 
+function sessionReadFailed(current, error) {
+  if (!current()) return;
+  setMessage(globalMessage, errorMessage(error), "error");
+  const retry = document.documentElement.lang.startsWith("ar") ? "إعادة تحميل الجلسات" : "Reload sessions";
+  content.innerHTML = `<button type="button" class="button" id="retrySessions">${retry}</button>`;
+  el("retrySessions").addEventListener("click", () => current() && renderSessions());
+}
+
 async function renderSessionDetail(sessionID, executionID = "", eventCategory = "all") {
   const current = beginSessionMemoryRead();
   const projectID = state.project.project_id;
-  const detail = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/sessions/${encodeURIComponent(sessionID)}`);
+  let detail;
+  try { detail = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/sessions/${encodeURIComponent(sessionID)}`); }
+  catch (error) { return sessionReadFailed(current, error); }
   if (!current()) return;
   const session = detail.session;
+  if (session.session_id !== sessionID || (session.project_id && session.project_id !== projectID)) {
+    return sessionReadFailed(current, new Error("Session changed. Reload history."));
+  }
   const traces = detail.cue_executions || [];
   const events = detail.events || [];
   const rehearsalSummary = !executionID && session.session_type === "REHEARSAL" && session.ended_at;
@@ -416,21 +434,29 @@ async function renderSessionDetail(sessionID, executionID = "", eventCategory = 
     </div>`;
   const approval = el("rehearsalApproval");
   approval?.querySelector("button").addEventListener("click", () => {
+    if (!current()) return;
     approval.textContent = "Loading timing approval…";
     renderRehearsalApproval(approval, projectID, session);
   });
-  el("sessionEventCategory")?.addEventListener("change", (event) => renderSessionDetail(sessionID, executionID, event.target.value).catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
-  el("exportSessionTrace")?.addEventListener("click", () => downloadSessionTrace(session, traces, events));
-  el("prepareSessionCompare")?.addEventListener("click", () => prepareSessionComparison(session, traces, events, projectID, current).catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
-  el("backSessions").addEventListener("click", () => renderSessions().catch((error) => setMessage(globalMessage, errorMessage(error), "error")));
+  el("sessionEventCategory")?.addEventListener("change", (event) => current() && renderSessionDetail(sessionID, executionID, event.target.value));
+  el("exportSessionTrace")?.addEventListener("click", () => current() && downloadSessionTrace(session, traces, events));
+  el("prepareSessionCompare")?.addEventListener("click", () => current() && prepareSessionComparison(session, traces, events, projectID, current));
+  el("backSessions").addEventListener("click", () => current() && renderSessions());
 }
 
 async function prepareSessionComparison(primarySession, primaryCues, primaryEvents, projectID, current) {
   const panel = el("sessionComparisonPanel");
-  if (!panel) return;
+  if (!panel || !current()) return;
+  const list = panel.stagecoreComparisonList = {};
+  const active = () => current() && panel.stagecoreComparisonList === list;
   panel.textContent = "Loading completed Sessions…";
-  const sessions = await loadSessions();
-  if (!current()) return;
+  let sessions;
+  try { sessions = await loadSessions(); }
+  catch (error) {
+    if (active()) panel.textContent = errorMessage(error);
+    return;
+  }
+  if (!active()) return;
   const candidates = sessions.filter((item) => item.session_id !== primarySession.session_id && item.session_type === primarySession.session_type && item.ended_at && ["COMPLETED", "ABORTED"].includes(item.status));
   if (!candidates.length) {
     panel.textContent = "No other completed Session of this type is available in this Project.";
@@ -440,17 +466,24 @@ async function prepareSessionComparison(primarySession, primaryCues, primaryEven
   const choice = el("sessionComparisonChoice");
   choice?.addEventListener("change", async () => {
     const result = el("sessionComparisonResult");
-    if (!current() || !result) return;
+    if (!active() || !result) return;
     const request = {};
     panel.stagecoreComparisonRequest = request;
-    if (!choice.value) { result.textContent = ""; return; }
+    const selected = choice.value;
+    if (!candidates.some(item => item.session_id === selected)) { result.textContent = ""; return; }
     result.textContent = "Loading comparison…";
     try {
-      const detail = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/sessions/${encodeURIComponent(choice.value)}`);
-      if (!current() || panel.stagecoreComparisonRequest !== request) return;
+      const detail = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/sessions/${encodeURIComponent(selected)}`);
+      if (!active() || panel.stagecoreComparisonRequest !== request) return;
+      const other = detail.session;
+      if (other.session_id !== selected || other.project_id !== projectID || other.session_type !== primarySession.session_type ||
+          !other.ended_at || !["COMPLETED", "ABORTED"].includes(other.status)) {
+        result.textContent = "Session changed. Reload the comparison.";
+        return;
+      }
       result.innerHTML = sessionComparisonMarkup(primarySession, primaryCues, primaryEvents, detail.session, detail.cue_executions || [], detail.events || []);
     } catch (error) {
-      if (current() && panel.stagecoreComparisonRequest === request) result.textContent = errorMessage(error);
+      if (active() && panel.stagecoreComparisonRequest === request) result.textContent = errorMessage(error);
     }
   });
 }

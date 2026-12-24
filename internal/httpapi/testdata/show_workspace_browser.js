@@ -161,7 +161,10 @@
     }
     if (apiMutations.length !== mutationsBeforeReview) throw new Error(`opening Preview timing review changed session approval: ${apiMutations.slice(mutationsBeforeReview).join(", ")}`);
     const mutationsBeforeCapture = apiMutations.length;
-    await touchActivate(captureToggle());
+    const oldCapture = captureToggle();
+    const oldApproval = document.querySelector(`tr[data-timing-session="${previewSession.session_id}"] .timing-selection`);
+    if (!oldApproval) throw new Error("Missing Preview review control");
+    await touchActivate(oldCapture);
     const pauseDeadline = Date.now() + 5000;
     while (Date.now() < pauseDeadline && captureToggle()?.dataset.paused !== "true") await new Promise((resolve) => setTimeout(resolve, 25));
     if (captureToggle()?.dataset.paused !== "true") throw new Error("Preview timing capture did not enter the paused state");
@@ -169,6 +172,10 @@
     const resumeDeadline = Date.now() + 5000;
     while (Date.now() < resumeDeadline && captureToggle()?.dataset.paused !== "false") await new Promise((resolve) => setTimeout(resolve, 25));
     if (captureToggle()?.dataset.paused !== "false") throw new Error("Preview timing capture did not resume");
+    // Delayed input from a retired report must not change the new review.
+    oldApproval.value = "INCLUDE";
+    oldApproval.dispatchEvent(new Event("change"));
+    oldCapture.dispatchEvent(new Event("click"));
     const captureWrites = apiMutations.slice(mutationsBeforeCapture);
     if (captureWrites.length !== 2 || captureWrites.some((request) => !request.startsWith(`PUT /api/v1/projects/${config.project}/timing-intelligence/sessions/${previewSession.session_id}`))) {
       throw new Error(`Pause/Resume wrote unexpected API mutations: ${captureWrites.join(", ")}`);

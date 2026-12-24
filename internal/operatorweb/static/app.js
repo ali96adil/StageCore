@@ -1881,15 +1881,20 @@ async function renderRuntime(startPolling = false, options = {}) {
   el("forceStopSessionButton")?.addEventListener("click", forceStopSessionRuntime);
   // Opening Timing never approves a rehearsal: the existing reviewed,
   // reversible INCLUDE/EXCLUDE API remains the sole confirmation path.
-  el("runtimeRehearsalApproval")?.addEventListener("click", () => {
+  const currentReviewLink = event => event.currentTarget.isConnected && state.page === "runtime" &&
+    state.navigation === navigation && state.csrf === csrf && state.user === user && state.project?.project_id === rawProjectID;
+  el("runtimeRehearsalApproval")?.addEventListener("click", event => {
+    if (!currentReviewLink(event)) return;
     renderTimingIntelligenceWorkspace().catch((error) => setMessage(globalMessage, errorMessage(error), "error"));
   });
-  el("runtimeRehearsalSummary")?.addEventListener("click", async () => {
+  el("runtimeRehearsalSummary")?.addEventListener("click", async event => {
+    if (!currentReviewLink(event)) return;
     setPage("sessions");
     try { await renderSessionDetail(endedRehearsal.sessionID); }
     catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
   });
-  el("runtimeCueTrace")?.addEventListener("click", async () => {
+  el("runtimeCueTrace")?.addEventListener("click", async event => {
+    if (!currentReviewLink(event)) return;
     setPage("sessions");
     try { await renderSessionDetail(active.session_id, traceID); }
     catch (error) { setMessage(globalMessage, errorMessage(error), "error"); }
