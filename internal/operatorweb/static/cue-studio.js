@@ -898,7 +898,8 @@
     }
     if (!form.dataset.sc009History) {
       form.dataset.sc009History = "true";
-      const schedule = () => {
+      const schedule = (event) => {
+        if (event?.target?.closest?.("#sc009EditorRecovery, #sc009ActionPresets")) return;
         clearTimeout(historyTimer);
         historyTimer = setTimeout(recordDraftHistory, 300);
       };
@@ -931,8 +932,9 @@
 
   function bindEditorRecovery(form, cue, workspace) {
     const dialog = pick("cueDialog");
+    dialog?.disposeRecovery?.();
     const projectID = state.project?.project_id;
-    const user = state.user;
+    const {user, csrf, navigation} = state;
     const base = readDraftHistory(true);
     if (!dialog || !projectID || !user || !base) return;
     const cueID = cue?.cue_id || "";
@@ -972,23 +974,57 @@
     localChoices.setAttribute("aria-label", tr("المسودات المحلية", "Local recovery drafts"));
     panel.append(localStatus, localChoices, localRestore, localDiscard, localReview);
 
+    const keepLocal = document.createElement("button");
+    keepLocal.id = "sc009KeepLocal";
+    keepLocal.type = "button";
+    keepLocal.className = "button ghost";
+    keepLocal.textContent = tr("احفظ محلياً وأغلق", "Keep locally and close");
+    const retry = document.createElement("button");
+    retry.id = "sc009Retry";
+    retry.type = "button";
+    retry.className = "button ghost";
+    retry.hidden = true;
+    retry.textContent = tr("تحقق من نسخة الخادم", "Check Hub recovery");
+    const serverReview = document.createElement("textarea");
+    serverReview.hidden = true;
+    serverReview.id = "sc009ServerReview";
+    serverReview.readOnly = true;
+    serverReview.setAttribute("aria-label", tr("معاينة نسخة الخادم", "Hub recovery preview"));
+    panel.append(keepLocal, retry, serverReview);
+
     const scope = user.user_id && JSON.stringify([user.user_id, projectID, cueID]);
     const prefix = scope && "stagecore.cue-recovery.v2:" + scope + ":";
     const legacyKey = scope && "stagecore.cue-recovery.v1:" + scope;
     const localMessage = (ar, en) => { localStatus.textContent = tr(ar, en); };
-    const { timecode, ...previousBaseline } = JSON.parse(base);
+    const baseline = JSON.parse(base);
+    const { timecode, ...previousBaseline } = baseline;
+    const legacyBase = JSON.stringify(previousBaseline);
+    const validDraft = (draft) => Array.isArray(draft?.fields) &&
+      draft.fields.length === historyFields.length &&
+      draft.fields.every((value, i) => typeof value === typeof baseline.fields[i]) &&
+      Array.isArray(draft.links) && draft.links.every(id => typeof id === "string") &&
+      Array.isArray(draft.actions) && draft.actions.every(action =>
+        action && typeof action === "object" && !Array.isArray(action)) &&
+      (draft.timecode === undefined || (Array.isArray(draft.timecode) &&
+        draft.timecode.length === timecodeFields.length &&
+        draft.timecode.every(value => value === null || typeof value === "string")));
     const compatible = (saved) => saved?.version === 1 && saved.cue_id === cueID &&
-      (saved.base === base || saved.base === JSON.stringify(previousBaseline)) &&
-      saved.draft?.fields?.length === historyFields.length &&
-      Array.isArray(saved.draft.links) && Array.isArray(saved.draft.actions);
+      (saved.base === base || saved.base === legacyBase) && validDraft(saved.draft);
+    // Both store methods limit the encoded recovery document to 16 KiB.
+    const encoder = new TextEncoder();
+    const fitsHub = doc => encoder.encode(JSON.stringify(doc)).byteLength <= 16 * 1024;
+    const sizeNotice = () => tr("تتجاوز المسودة حد الخادم (16 KiB). تحقق من حالة الحفظ المحلي.",
+      "This draft exceeds the Hub limit (16 KiB). Check the browser storage status.");
     const candidates = [];
     let localPending = null;
     let ownedKey = "";
     let ownedDraft = base;
+    let ownedRaw = "";
     const recoveryDocument = (current) => ({ version: 1, cue_id: cueID, base, draft: JSON.parse(current) });
     const addCandidate = (storage, key) => {
-      const saved = JSON.parse(storage.getItem(key) || "null");
-      if (saved?.version === 1 && saved.cue_id === cueID && saved.draft) candidates.push({ storage, key, saved });
+      const raw = storage.getItem(key);
+      const saved = JSON.parse(raw || "null");
+      if (saved?.version === 1 && saved.cue_id === cueID && saved.draft) candidates.push({ storage, key, saved, raw });
     };
     try {
       if (prefix) {
@@ -1004,17 +1040,28 @@
       localMessage("تخزين المسودات في المتصفح غير متاح.", "Browser draft storage is unavailable.");
     }
     function writeLocal(current) {
-      if (!prefix) return false;
-      if (current === ownedDraft) return true;
+      if (!prefix) {
+        localMessage("تعذّر تحديد حساب التخزين المحلي.", "Browser storage needs an identified account.");
+        return false;
+      }
       try {
+        if (current === ownedDraft && (!ownedKey || window.localStorage.getItem(ownedKey) === ownedRaw)) return true;
         // Each revision has its own key. A different tab can remove only the
         // revision it reviewed, even if the original editor has since edited it.
         const key = current === base ? "" : prefix + window.crypto.getRandomValues(new Uint32Array(4)).join("-");
-        if (key) window.localStorage.setItem(key, JSON.stringify(recoveryDocument(current)));
+        const raw = key ? JSON.stringify({...recoveryDocument(current), stored_at: Date.now()}) : "";
+        if (key) {
+          window.localStorage.setItem(key, raw);
+          if (window.localStorage.getItem(key) !== raw) throw new Error("Local draft not retained");
+        }
         const previous = ownedKey;
+        const previousRaw = ownedRaw;
         ownedKey = key;
+        ownedRaw = raw;
         ownedDraft = current;
-        if (previous) window.localStorage.removeItem(previous);
+        if (previous && window.localStorage.getItem(previous) === previousRaw) {
+          window.localStorage.removeItem(previous);
+        }
         return true;
       } catch (_) {
         localMessage("تعذّر تخزين المسودة في المتصفح.", "The browser could not store this draft.");
@@ -1032,23 +1079,40 @@
       localMessage(matches ? "توجد مسودة محفوظة في المتصفح." : "تغيّر الكيو منذ حفظ المسودة. راجع التعديلات قبل نقلها.",
         matches ? "A recovery draft is available in this browser." : "The Cue changed since this draft was saved. Review the edits before transferring them.");
     };
-    const refreshLocalChoices = () => {
+    const refreshLocalChoices = (preferred = "") => {
       localChoices.textContent = "";
-      candidates.forEach((_, index) => {
+      candidates.forEach(({saved}, index) => {
         const option = document.createElement("option");
         option.value = String(index);
-        option.textContent = tr("مسودة ", "Draft ") + (index + 1);
+        const when = Number.isFinite(saved.stored_at) ? new Date(saved.stored_at).toLocaleString() : "";
+        const name = saved.draft?.fields?.[1];
+        option.textContent = [tr("مسودة ", "Draft ") + (index + 1),
+          typeof name === "string" ? name.slice(0, 64) : "", when].filter(Boolean).join(" · ");
         localChoices.append(option);
       });
-      localChoices.value = "0";
-      localPending = candidates[0] || null;
+      const index = Math.max(0, candidates.findIndex(item => item.key === preferred));
+      localChoices.value = String(index);
+      localPending = candidates[index] || null;
       showLocalCandidate();
     };
     localChoices.onchange = () => {
       localPending = candidates[Number(localChoices.value)] || null;
       showLocalCandidate();
     };
+    function stillAvailable(candidate) {
+      try {
+        if (candidate.storage.getItem(candidate.key) === candidate.raw) return true;
+      } catch (_) {
+        localMessage("تعذّر فحص المسودة المحلية.", "Could not check this local copy.");
+        return false;
+      }
+      candidates.splice(candidates.indexOf(candidate), 1);
+      refreshLocalChoices();
+      localMessage("تغيّرت النسخة في تبويب آخر. راجع القائمة.", "This copy changed in another tab. Review the list.");
+      return false;
+    }
     function removeLocalCandidate() {
+      if (!localPending || !stillAvailable(localPending)) return false;
       try {
         localPending.storage.removeItem(localPending.key);
       } catch (_) {
@@ -1068,7 +1132,12 @@
     let timer;
     let queue = Promise.resolve();
     const lifetime = new AbortController();
-    const active = () => dialog.open && state.user === user && state.project?.project_id === projectID && panel.isConnected;
+    const editor = dialog.viewCurrent;
+    const sameScope = () => state.user === user && state.csrf === csrf && state.navigation === navigation &&
+      state.project?.project_id === projectID && dialog.viewCurrent === editor;
+    let finished = false;
+    const active = () => !finished && dialog.open && sameScope() && panel.isConnected;
+    const ownsView = () => active() && (!dialog.savingView || dialog.savingView !== editor);
     const message = (ar, en) => { if (active()) status.textContent = tr(ar, en); };
     const checkpointsPath = `/api/v1/projects/${encodeURIComponent(projectID)}/cues/${encodeURIComponent(cueID)}/editor-checkpoints`;
     const checkpointSection = document.createElement("details");
@@ -1108,15 +1177,11 @@
     panel.append(checkpointSection);
     let checkpointRecords = [];
     let selectedCheckpoint = null;
-    const checkpointCanRestore = (record) => {
-      const saved = record?.document;
-      const draft = saved?.draft;
-      return saved?.version === 1 && saved.cue_id === cueID &&
-        draft?.fields?.length === historyFields.length && Array.isArray(draft.links) &&
-        draft.links.every((id) => typeof id === "string") && Array.isArray(draft.actions) &&
-        draft.actions.every((action) => action && typeof action === "object" && !Array.isArray(action)) &&
-        (!draft.timecode || (Array.isArray(draft.timecode) && draft.timecode.length === timecodeFields.length));
-    };
+    const checkpointCanRestore = record => record?.document?.version === 1 &&
+      record.document.cue_id === cueID && validDraft(record.document.draft);
+    let checkpointEpoch = 0;
+    let checkpointBusy = false;
+    let checkpointsLoaded = false;
     const renderCheckpointSelection = () => {
       selectedCheckpoint = checkpointRecords.find((record) => record.checkpoint_id === checkpointList.value) || null;
       checkpointPreview.hidden = !selectedCheckpoint;
@@ -1139,31 +1204,38 @@
     };
     checkpointList.onchange = renderCheckpointSelection;
     checkpointSave.onclick = async () => {
-      if (!active()) return;
+      if (!cueID || !ownsView() || checkpointBusy) return;
       const name = checkpointName.value.trim();
       const current = readDraftHistory(true);
       if (!name || !current) {
         checkpointStatus.textContent = tr("أدخل اسماً وتأكد من صلاحية حقول المسودة.", "Enter a name and make sure the draft fields are valid.");
         return;
       }
-      checkpointSave.disabled = true;
+      const document = recoveryDocument(current);
+      if (!fitsHub(document)) {
+        checkpointStatus.textContent = sizeNotice();
+        return;
+      }
+      checkpointBusy = checkpointSave.disabled = true;
       try {
         const created = await api(checkpointsPath, {
-          method: "POST", json: { name, document: recoveryDocument(current) },
+          method: "POST", json: { name, document },
         });
         if (!active()) return;
+        if (!created?.checkpoint_id || created.cue_id !== cueID) throw new Error("Unexpected checkpoint");
+        ++checkpointEpoch;
         checkpointRecords = [created, ...checkpointRecords.filter((record) => record.checkpoint_id !== created.checkpoint_id)].slice(0, 20);
-        checkpointName.value = "";
+        if (checkpointName.value.trim() === name) checkpointName.value = "";
         renderCheckpointList(created.checkpoint_id);
         checkpointStatus.textContent = tr("حُفظت نقطة المسودة. لم يتغير الكيو المنشور.", "Draft checkpoint saved. The authored Cue was not changed.");
       } catch (_) {
         if (active()) checkpointStatus.textContent = tr("تعذّر حفظ نقطة المسودة.", "Could not save the draft checkpoint.");
       } finally {
-        checkpointSave.disabled = false;
+        checkpointBusy = checkpointSave.disabled = false;
       }
     };
     checkpointRestore.onclick = () => {
-      if (!active() || !checkpointCanRestore(selectedCheckpoint)) return;
+      if (!ownsView() || checkpointBusy || !checkpointCanRestore(selectedCheckpoint)) return;
       const current = readDraftHistory(true);
       const stale = !compatible(selectedCheckpoint.document);
       if ((stale || current !== base) && !window.confirm(tr(
@@ -1172,35 +1244,39 @@
       ))) return;
       applyEditorDraft(selectedCheckpoint.document.draft);
       recordDraftHistory();
+      schedule();
       checkpointStatus.textContent = tr("استُرجعت المسودة في المحرر فقط. احفظ الكيو عند الجاهزية.", "Draft restored into the editor only. Save the Cue when ready.");
     };
     checkpointDelete.onclick = async () => {
-      if (!active() || !selectedCheckpoint || !window.confirm(tr("حذف نقطة الحفظ المحددة؟", "Delete this checkpoint?"))) return;
+      if (!ownsView() || checkpointBusy || !selectedCheckpoint || !window.confirm(tr("حذف نقطة الحفظ المحددة؟", "Delete this checkpoint?"))) return;
       const deleting = selectedCheckpoint;
-      checkpointDelete.disabled = true;
+      checkpointBusy = checkpointDelete.disabled = true;
       try {
         await api(`${checkpointsPath}/${encodeURIComponent(deleting.checkpoint_id)}`, { method: "DELETE" });
         if (!active()) return;
+        ++checkpointEpoch;
         checkpointRecords = checkpointRecords.filter((record) => record.checkpoint_id !== deleting.checkpoint_id);
         renderCheckpointList();
         checkpointStatus.textContent = tr("حُذفت نقطة الحفظ.", "Checkpoint deleted.");
       } catch (_) {
         if (active()) checkpointStatus.textContent = tr("تعذّر حذف نقطة الحفظ.", "Could not delete the checkpoint.");
       } finally {
-        checkpointDelete.disabled = false;
+        checkpointBusy = checkpointDelete.disabled = false;
       }
     };
     const loadCheckpoints = async () => {
-      if (!cueID) return;
+      if (!cueID || !active() || checkpointBusy) return;
+      const epoch = ++checkpointEpoch;
       try {
         const result = await api(checkpointsPath);
-        if (!active()) return;
+        if (!active() || epoch !== checkpointEpoch) return;
+        checkpointsLoaded = true;
         checkpointRecords = Array.isArray(result.checkpoints) ?
           result.checkpoints.filter((record) => record?.cue_id === cueID && record?.checkpoint_id && record?.name) : [];
-        renderCheckpointList();
+        renderCheckpointList(selectedCheckpoint?.checkpoint_id);
         if (checkpointRecords.length) checkpointStatus.textContent = tr("تُحفظ هذه النقاط لهذا المستخدم والكيو فقط.", "These checkpoints are saved for this user and Cue only.");
       } catch (_) {
-        if (active()) checkpointStatus.textContent = tr("تعذّر تحميل نقاط الحفظ.", "Could not load checkpoints.");
+        if (active() && epoch === checkpointEpoch) checkpointStatus.textContent = tr("تعذّر تحميل نقاط الحفظ.", "Could not load checkpoints.");
       }
     };
     const clearRecovery = async () => {
@@ -1209,40 +1285,95 @@
         generation = "";
       }
     };
+    let loading = false;
+    let needsRead = true;
+    // Internet reachability is not a reliable indicator of access to a local Hub.
+    // Pause automatic writes on disconnect, but let a manual check reach the LAN.
+    let pauseWrites = false;
+    let deleting = false;
+    let pendingWrite = null;
+    let writing = false;
     const reportFailure = (error) => {
-      if (error?.status === 409) blocked = true;
-      message("تعذّر حفظ الاسترجاع. أبقِ المحرر مفتوحاً وأعد الاتصال، أو راجع التبويب الآخر.",
-        "Recovery could not be saved. Keep the editor open and reconnect or check the other tab.");
+      if (!active()) return;
+      // A lost response may already have changed the generation. Never replay
+      // the previous write against a newly fetched generation automatically.
+      blocked = needsRead = true;
+      pendingWrite = null;
+      retry.hidden = false;
+      restore.hidden = discard.hidden = serverReview.hidden = true;
+      if (error?.status === 409) {
+        message("تغيّرت نسخة الخادم في تبويب آخر. افحص النسخة قبل الاختيار.",
+          "Another tab changed the Hub copy. Check Hub recovery before choosing a version.");
+      } else {
+        message("تعذّر الاتصال بنسخة الخادم. تحقق من الحفظ المحلي ثم أعد المحاولة.",
+          "Hub recovery unavailable. Check browser storage and retry when connected.");
+      }
     };
     const cacheLocal = () => {
-      if (!active() || restoringDraft) return;
+      if (!active() || restoringDraft) return false;
       const current = readDraftHistory(true);
-      if (current === null) return;
-      if (writeLocal(current) && !localPending) {
+      if (current === null) {
+        localMessage("تعذّرت قراءة الحقول. أبقِ المحرر مفتوحاً.", "Cannot read the draft. Keep this editor open.");
+        return false;
+      }
+      const stored = writeLocal(current);
+      if (stored && !localPending) {
         localMessage(current === base ? "" : "حُفظت مسودة في المتصفح.",
           current === base ? "" : "Draft stored in this browser.");
       }
+      return stored;
     };
     const flush = (keepalive = false) => {
-      if (!active() || blocked || localPending || restoringDraft) return;
+      if (!active() || blocked || localPending || restoringDraft || pauseWrites) return;
       const current = readDraftHistory(true);
       if (current === null) {
         message("تعذّر قراءة حقول المحرر. آخر نسخة محفوظة تبقى متاحة.",
           "The editor fields could not be read. The last saved recovery is still available.");
         return;
       }
+      // Keep one request in flight and only the newest unsent state. The
+      // snapshot may be a return to the baseline while a write is pending.
+      pendingWrite = {current, keepalive};
+      if (writing) return;
+      writing = true;
       queue = queue.then(async () => {
-        if (blocked || localPending || current === lastSaved || !active()) return;
-        if (current === base && !generation) return;
-        const document = recoveryDocument(current);
-        const saved = await api(path, { method: "PUT", json: { generation, document }, keepalive });
-        generation = saved.generation;
-        ownsRecovery = true;
-        lastSaved = current;
-        message("حُفظت نسخة للاسترجاع.", "Recovery saved.");
-      }).catch(reportFailure);
+        try {
+          while (pendingWrite && active() && !blocked && !pauseWrites && !localPending) {
+            const next = pendingWrite;
+            pendingWrite = null;
+            if (next.current === lastSaved) continue;
+            if (next.current === base) {
+              if (ownsRecovery) await clearRecovery();
+              ownsRecovery = false;
+              lastSaved = base;
+              message("", "");
+              continue;
+            }
+            const document = recoveryDocument(next.current);
+            if (!fitsHub(document)) {
+              status.textContent = sizeNotice();
+              continue;
+            }
+            const saved = await api(path, {method: "PUT", json: {generation, document}, keepalive: next.keepalive});
+            if (!saved?.generation) throw new Error("Missing recovery generation");
+            generation = saved.generation;
+            ownsRecovery = true;
+            lastSaved = next.current;
+            if (!pendingWrite && ownedDraft === lastSaved) {
+              message("حُفظت نسخة استرجاع على الخادم.", "Recovery saved on the Hub.");
+            }
+          }
+        } catch (error) {
+          reportFailure(error);
+        } finally {
+          writing = false;
+          pendingWrite = null;
+        }
+      });
     };
-    const schedule = () => {
+    const schedule = (event) => {
+      if (!active() || restoringDraft || panel.contains?.(event?.target || null) ||
+          event?.target?.closest?.("#sc009ActionPresets")) return;
       cacheLocal();
       clearTimeout(timer);
       timer = setTimeout(flush, 400);
@@ -1252,12 +1383,62 @@
     form.addEventListener("change", schedule, options);
     const changes = new MutationObserver(schedule);
     changes.observe(pick("actionsEditor"), { childList: true, subtree: true });
-    window.addEventListener("online", () => { if (loaded) flush(); else load(); }, options);
+    const reconnect = () => {
+      if (!ownsView() || loading || deleting || writing) return;
+      pauseWrites = false;
+      retry.hidden = true;
+      if (needsRead) load();
+      else if (blocked) message("راجع نسخة الخادم قبل المتابعة.", "Review Hub recovery before continuing.");
+      else {
+        message("", "");
+        flush();
+      }
+      if (!checkpointsLoaded) loadCheckpoints();
+    };
+    retry.onclick = reconnect;
+    window.addEventListener("online", reconnect, options);
+    window.addEventListener("offline", () => {
+      if (!active()) return;
+      pauseWrites = true;
+      cacheLocal();
+      retry.hidden = false;
+      message("انقطع الاتصال. راجع حالة الحفظ المحلي.", "Offline. Check browser storage status.");
+    }, options);
     window.addEventListener("pagehide", () => { cacheLocal(); flush(true); }, options);
-    let loaded = false;
+    window.addEventListener("storage", event => {
+      if (!active() || !prefix || event.storageArea !== window.localStorage ||
+          (event.key !== null && !event.key.startsWith(prefix))) return;
+      const selected = localPending?.key;
+      if (event.key === null) {
+        for (let i = candidates.length - 1; i >= 0; i--) {
+          if (candidates[i].storage === event.storageArea) candidates.splice(i, 1);
+        }
+      } else {
+        const index = candidates.findIndex(item => item.key === event.key);
+        if (index >= 0) candidates.splice(index, 1);
+        if (event.newValue && event.key !== ownedKey) {
+          try { addCandidate(event.storageArea, event.key); } catch (_) { /* ignore incomplete records */ }
+        }
+      }
+      refreshLocalChoices(selected);
+      if (!event.newValue && (event.key === ownedKey || event.key === null)) {
+        ownedKey = ownedRaw = "";
+        ownedDraft = base;
+        localMessage("حُذفت النسخة المحلية في تبويب آخر. احفظها قبل الإغلاق.",
+          "Another tab removed this copy. Keep it locally before closing.");
+      } else if (!localPending) {
+        localMessage("", "");
+      }
+    }, options);
+    keepLocal.onclick = () => {
+      if (!ownsView() || !cacheLocal()) return;
+      clearTimeout(timer);
+      finished = true;
+      dialog.close();
+    };
 
     localRestore.onclick = () => {
-      if (!active() || !localPending) return;
+      if (!ownsView() || !localPending || !stillAvailable(localPending)) return;
       if (!compatible(localPending.saved)) {
         localReview.value = JSON.stringify(localPending.saved.draft, null, 2);
         localReview.hidden = false;
@@ -1273,77 +1454,101 @@
       schedule();
     };
     localDiscard.onclick = () => {
-      if (!active() || !window.confirm(tr("حذف المسودة المحلية؟", "Delete this local recovery draft?"))) return;
+      if (!ownsView() || !window.confirm(tr("حذف المسودة المحلية؟", "Delete this local recovery draft?"))) return;
       if (!localPending || !removeLocalCandidate()) return;
       schedule();
     };
     const closeRecovery = () => {
-      if (active()) writeLocal(base);
+      if (!active()) return;
+      writeLocal(base);
+      finished = true;
       clearTimeout(timer);
       blocked = true;
       queue = queue.then(async () => {
         // A save/discard event from an obsolete editor must not delete the
         // previous Project's server recovery after the operator switched
         // projects. Its local copy remains available in the original scope.
-        if (ownsRecovery && state.user === user && state.project?.project_id === projectID) {
+        if (ownsRecovery && sameScope()) {
           await clearRecovery();
         }
       }).catch(reportFailure);
     };
     dialog.addEventListener("stagecore:cue-saved", closeRecovery, options);
     dialog.addEventListener("stagecore:cue-discard", closeRecovery, options);
-    dialog.addEventListener("close", () => {
-      if (dialog.open) return;
+    const dispose = () => {
+      finished = true;
       clearTimeout(timer);
       changes.disconnect();
       lifetime.abort();
       panel.remove();
-    }, options);
+      if (dialog.disposeRecovery === dispose) delete dialog.disposeRecovery;
+    };
+    dialog.disposeRecovery = dispose;
+    dialog.addEventListener("close", () => { if (!dialog.open) dispose(); }, options);
     async function load() {
+      if (!active() || loading || writing || deleting) return;
+      loading = blocked = true;
+      retry.disabled = true;
       try {
         const saved = await api(path);
         if (!active()) return;
-        loaded = true;
-        generation = saved.generation || "";
+        if (typeof saved?.generation !== "string") throw new Error("Invalid recovery response");
+        needsRead = false;
+        retry.hidden = !pauseWrites;
+        ownsRecovery = false;
+        generation = saved.generation;
+        lastSaved = base;
         const document = saved.document;
         if (!generation) {
           blocked = false;
+          message("", "");
           flush();
           return;
         }
         const draft = document?.draft;
         const matches = compatible(document);
-        message(matches ? "توجد مسودة محفوظة لهذا الكيو." : "توجد مسودة لكيو آخر أو لنسخة أقدم.",
-          matches ? "A recovery draft exists for this Cue." : "Recovery belongs to another Cue or an older version.");
+        const sameCue = document?.cue_id === cueID;
+        message(matches ? "توجد مسودة محفوظة لهذا الكيو. راجعها قبل الاسترجاع." :
+          "نسخة الخادم لكيو آخر أو لإصدار سابق. لم تُستبدل.",
+          matches ? "Review the Hub draft before restoring it." :
+          "The Hub copy belongs to another Cue or revision. It has not been overwritten.");
+        serverReview.value = JSON.stringify(draft ?? {}, null, 2);
+        serverReview.hidden = false;
         restore.hidden = !matches;
-        discard.hidden = false;
+        discard.hidden = !sameCue;
         restore.onclick = () => {
-          if (!active() || (readDraftHistory(true) !== base &&
+          if (!ownsView() || !matches || deleting || restore.hidden || (readDraftHistory(true) !== base &&
               !window.confirm(tr("استبدال التعديلات الحالية بالمسودة المحفوظة؟", "Replace these edits with the saved draft?")))) return;
           applyEditorDraft(draft);
           lastSaved = readDraftHistory(true);
           recordDraftHistory();
           ownsRecovery = true;
           blocked = false;
-          restore.hidden = discard.hidden = true;
+          restore.hidden = discard.hidden = serverReview.hidden = true;
           cacheLocal();
           message("استُرجعت المسودة.", "Draft recovered.");
         };
         discard.onclick = async () => {
-          if (!active() || !window.confirm(tr("حذف نسخة الاسترجاع؟", "Delete the saved recovery?"))) return;
+          if (!ownsView() || !sameCue || deleting || discard.hidden ||
+              !window.confirm(tr("حذف نسخة الاسترجاع من الخادم؟", "Delete this Hub recovery copy?"))) return;
+          deleting = discard.disabled = restore.disabled = true;
           try {
             await clearRecovery();
             if (!active()) return;
             blocked = false;
-            restore.hidden = discard.hidden = true;
+            restore.hidden = discard.hidden = serverReview.hidden = true;
             message("حُذفت نسخة الاسترجاع.", "Recovery discarded.");
             flush();
           } catch (error) {
             reportFailure(error);
+          } finally {
+            deleting = discard.disabled = restore.disabled = false;
           }
         };
       } catch (error) {
         reportFailure(error);
+      } finally {
+        loading = retry.disabled = false;
       }
     }
     load();
@@ -1351,7 +1556,8 @@
   }
 
   function bindActionPresets(workspace) {
-    const user = state.user;
+    const {user, csrf, navigation} = state;
+    const editor = pick("cueDialog")?.viewCurrent;
     const projectID = state.project?.project_id;
     if (!user || !projectID) return;
     const path = `/api/v1/projects/${encodeURIComponent(projectID)}/cue-action-presets`;
@@ -1393,6 +1599,7 @@
     pick(panel.id)?.remove();
     workspace.append(panel);
     const active = () => pick("cueDialog")?.open && panel.isConnected &&
+      pick("cueDialog").viewCurrent === editor && state.csrf === csrf && state.navigation === navigation &&
       state.user === user && state.project?.project_id === projectID;
     const filterRows = () => {
       const query = String(search.value || "").trim().toLocaleLowerCase();
@@ -1403,18 +1610,32 @@
       }
       emptySearch.hidden = visibleRows || list.children.length === 0;
     };
+    let refreshGeneration = 0;
     const refresh = async () => {
-      const { presets } = await api(path);
-      if (!active()) return;
+      const generation = ++refreshGeneration;
+      const current = () => active() && generation === refreshGeneration;
+      let presets;
+      try { ({presets} = await api(path)); }
+      catch (error) {
+        if (!current()) return;
+        if ([401, 403, 404].includes(error.status)) list.replaceChildren();
+        status.textContent = errorMessage(error);
+        return;
+      }
+      if (!current()) return;
+      const targets = new Map();
+      for (const target of state.f002Targets || []) {
+        const logicalName = String(target?.logical_name || "").trim();
+        if (logicalName && !targets.has(logicalName)) targets.set(logicalName, target.logical_type || "");
+      }
       list.replaceChildren();
       for (const preset of presets) {
         const row = document.createElement("li");
         const actions = Array.isArray(preset.actions) ? preset.actions : [preset.action].filter(Boolean);
         row.dataset.searchText = `${preset.name || ""} ${preset.description || ""} ${JSON.stringify(actions)}`.toLocaleLowerCase();
-        const targets = state.f002Targets || [];
         const targetPresent = actions.length > 0 && actions.every((action) => {
           const targetRef = String(action?.target_ref || "").trim();
-          return targetRef && targets.some((target) => target.logical_name === targetRef);
+          return targetRef && targets.has(targetRef);
         });
         const targetStatus = document.createElement("p");
         targetStatus.className = targetPresent ? "muted" : "message warn";
@@ -1435,7 +1656,7 @@
         const missingTargets = new Map();
         actions.forEach((action, index) => {
           const originalTarget = String(action?.target_ref || "").trim();
-          if (originalTarget && targets.some((target) => target.logical_name === originalTarget)) return;
+          if (originalTarget && targets.has(originalTarget)) return;
           if (!missingTargets.has(originalTarget)) missingTargets.set(originalTarget, []);
           missingTargets.get(originalTarget).push(index);
         });
@@ -1458,14 +1679,10 @@
             empty.value = "";
             empty.textContent = tr("أبقِ الهدف كما هو", "Keep current target");
             select.append(empty);
-            const choices = new Set();
-            for (const target of targets) {
-              const logicalName = String(target?.logical_name || "").trim();
-              if (!logicalName || choices.has(logicalName)) continue;
-              choices.add(logicalName);
+            for (const [logicalName, type] of targets) {
               const option = document.createElement("option");
               option.value = logicalName;
-              option.textContent = `${logicalName} · ${target.logical_type || ""}`;
+              option.textContent = `${logicalName} · ${type}`;
               select.append(option);
             }
             select.addEventListener("change", () => {
@@ -1500,7 +1717,7 @@
           ? tr(`أضف ${actions.length} إجراءات إلى الكيو`, `Add ${actions.length} actions to Cue`)
           : tr("أضف إلى الكيو", "Add to Cue"));
         insert.onclick = () => {
-          if (!active()) return;
+          if (!active() || !Array.from(list.children).includes(row)) return;
           actions.forEach((action, index) => {
             const copy = structuredClone(action);
             const originalTarget = String(action?.target_ref || "").trim();
@@ -1511,7 +1728,7 @@
         };
         const remove = button(tr("احذف القالب", "Delete preset"));
         remove.onclick = async () => {
-          if (!active() || !window.confirm(tr("حذف قالب «" + preset.name + "»؟", "Delete preset “" + preset.name + "”?"))) return;
+          if (!active() || remove.disabled || !Array.from(list.children).includes(row) || !window.confirm(tr("حذف قالب «" + preset.name + "»؟", "Delete preset “" + preset.name + "”?"))) return;
           remove.disabled = true;
           try {
             await api(path + "/" + encodeURIComponent(preset.preset_id), { method: "DELETE" });
@@ -1543,7 +1760,7 @@
       });
     });
     save.onclick = async () => {
-      if (!active()) return;
+      if (!active() || save.disabled) return;
       const actions = clipboardActions();
       const label = name.value.trim();
       if (!actions.length || !label) {
@@ -1557,8 +1774,10 @@
         if (summary) preset.description = summary;
         await api(path, { method: "POST", json: preset });
         if (!active()) return;
-        name.value = "";
-        description.value = "";
+        if (name.value.trim() === label && description.value.trim() === summary) {
+          name.value = "";
+          description.value = "";
+        }
         status.textContent = tr("حُفظ القالب.", "Preset saved.");
         await refresh();
       } catch (error) {

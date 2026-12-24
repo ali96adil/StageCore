@@ -52,7 +52,7 @@ async function openPresets({ presets, targets = [], clipboard = [], language = "
   panel.open = true;
   await panel.listeners.toggle();
   await new Promise(setImmediate);
-  return { panel, inserted, requests };
+  return { panel, inserted, requests, context };
 }
 
 function find(root, tagName) {
@@ -234,4 +234,69 @@ test("Missing Mixed-Cue preset targets can be explicitly remapped per action", a
   assert.deepEqual(inserted.map((action) => action.target_ref), ["LIGHTING", "VDMX"]);
   assert.deepEqual(inserted.map((action) => action.action_id), ["", ""]);
   assert.deepEqual(actions.map((action) => action.target_ref), ["OLD-LIGHT", "OLD-VISUAL"]);
+});
+
+test("A late preset list cannot replace a newer refresh or report a stale failure", async () => {
+  for (const failed of [true, false]) {
+    const {panel, context} = await openPresets({presets: []});
+    const old = Promise.withResolvers();
+    context.api = () => old.promise;
+    panel.listeners.toggle();
+    context.api = async () => ({presets: [{name: "Latest", action: {target_ref: "A"}}]});
+    panel.listeners.toggle();
+    await new Promise(setImmediate);
+    if (failed) old.reject(new Error("Stale"));
+    else old.resolve({presets: [{name: "Stale", action: {target_ref: "B"}}]});
+    await new Promise(setImmediate);
+    assert.match(contentText(panel), /Latest/);
+    assert.doesNotMatch(contentText(panel), /Stale/);
+  }
+});
+
+test("Revoked preset access clears the list and invalidates previously rendered insert buttons", async () => {
+  const {panel, context, inserted} = await openPresets({presets: [{name: "Private", action: {target_ref: "A"}}]});
+  const add = findAll(panel, "button").find(button => button.textContent === "Add to Cue");
+  context.api = async () => { throw Object.assign(new Error("Denied"), {status: 403}); };
+  panel.listeners.toggle();
+  await new Promise(setImmediate);
+  add.onclick();
+  assert.equal(inserted.length, 0);
+  assert.doesNotMatch(contentText(panel), /Private/);
+});
+
+test("Preset controls from a former credential cannot insert actions or change the Hub", async () => {
+  const {panel, context, inserted, requests} = await openPresets({
+    presets: [{name: "Private", action: {target_ref: "A"}}], clipboard: [{target_ref: "A"}],
+  });
+  context.state.csrf = "renewed";
+  const [name, desc] = findAll(panel, "input");
+  name.value = "old";
+  desc.value = "";
+  for (const button of findAll(panel, "button")) await button.onclick();
+  assert.equal(inserted.length, 0);
+  assert.equal(requests.length, 0);
+});
+
+test("Preset save is single flight and does not erase text entered for the next preset", async () => {
+  const {panel, context} = await openPresets({presets: [], clipboard: [{target_ref: "A"}]});
+  const [name, desc] = findAll(panel, "input");
+  const save = findAll(panel, "button")[0];
+  name.value = "one";
+  desc.value = "first";
+  const pending = Promise.withResolvers();
+  let posts = 0;
+  context.api = async (_, request) => {
+    if (!request) return {presets: []};
+    posts++;
+    return pending.promise;
+  };
+  const first = save.onclick();
+  const duplicate = save.onclick();
+  name.value = "two";
+  desc.value = "next";
+  pending.resolve({});
+  await Promise.all([first, duplicate]);
+  assert.equal(posts, 1);
+  assert.equal(name.value, "two");
+  assert.equal(desc.value, "next");
 });

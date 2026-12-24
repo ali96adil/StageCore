@@ -750,6 +750,19 @@
     const recoveryPrefix = "stagecore.cue-recovery.v2:" + JSON.stringify([config.user, config.project, parentID]) + ":";
     await waitFor(() => Array.from({length: localStorage.length}, (_, index) => localStorage.key(index))
       .some((key) => key?.startsWith(recoveryPrefix)), "browser-local full Cue recovery write");
+    const keepCopy = document.getElementById("sc009KeepLocal");
+    if (!keepCopy || keepCopy.type !== "button") throw new Error("Local close control is missing");
+    const confirmationsBeforeKeep = confirmationRequests;
+    keepCopy.click();
+    await waitFor(() => !document.getElementById("cueDialog").open, "closing the editor with a local draft");
+    const retained = Array.from({length: localStorage.length}, (_, index) => localStorage.key(index))
+      .filter(key => key?.startsWith(recoveryPrefix))
+      .map(key => JSON.parse(localStorage.getItem(key)).draft);
+    if (confirmationRequests !== confirmationsBeforeKeep ||
+        !retained.some(item => item.fields[1] === recoveryDraftName && item.links.length === 0 &&
+          item.actions[0]?.parameters?.scene_id === "offline-sim")) {
+      throw new Error("Keep locally and close failed to preserve the complete mixed Cue draft");
+    }
     const firstPass = { status: "PASS", ids: createdIDs, action_ids: editedActionIDs,
       edited_name: editedName, quick_edited_label: quickEditedLabel, quick_edited_notes: quickEditedNotes,
       mixed_form_undo: true, mixed_form_redo: true,

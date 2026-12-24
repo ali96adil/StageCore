@@ -397,3 +397,34 @@
 .cue-label-cell[data-cue-color="green"] { box-shadow: inset 0 -3px #2f855a; }
 .cue-label-cell[data-cue-color="amber"] { box-shadow: inset 0 -3px #a66a00; }
 .cue-label-cell[data-cue-color="purple"] { box-shadow: inset 0 -3px #805ad5; }
+
+/* Recovery stays readable on a narrow operator screen, including long JSON. */
+#sc009EditorRecovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#sc009EditorRecovery > p,
+#sc009EditorRecovery > textarea,
+#sc009NamedCheckpoints {
+  flex: 1 0 100%;
+  min-width: 0;
+  margin: 0;
+}
+#sc009EditorRecovery p:empty { display: none; }
+#sc009EditorRecovery :is(select, textarea, input, button) {
+  max-width: 100%;
+  min-width: 0;
+}
+#sc009EditorRecovery textarea {
+  direction: ltr;
+  text-align: left;
+  font-family: monospace;
+  min-height: 8rem;
+  resize: vertical;
+}
+#sc009NamedCheckpoints > summary { cursor: pointer; }
+#sc009NamedCheckpoints[open] > :not(summary) { margin-block-start: 8px; }
