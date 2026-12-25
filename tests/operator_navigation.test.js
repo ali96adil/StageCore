@@ -21,6 +21,10 @@ function deferred() {
   return {promise, resolve, reject};
 }
 
+function reportFor(project_id, status = "PASS") {
+  return {project_id, status, runtime_snapshot_id: "snapshot", evaluated_at: "2026-12-20T12:00:00Z", checks: []};
+}
+
 test("coalesces concurrent live Preflight reads for one project and session", async () => {
   const pending = deferred();
   let reads = 0;
@@ -36,7 +40,7 @@ test("coalesces concurrent live Preflight reads for one project and session", as
   const first = ctx.loadProjectPreflight("project-a");
   const second = ctx.loadProjectPreflight("project-a");
   assert.equal(reads, 1);
-  const report = {status: "PASS"};
+  const report = reportFor("project-a");
   pending.resolve(report);
   assert.equal(await first, report);
   assert.equal(await second, report);
@@ -105,7 +109,7 @@ test("late Preflight reply is ignored after navigating away", async () => {
   vm.runInNewContext(preflightRenderer, ctx);
   const render = ctx.renderPreflight();
   ctx.state.page = "cues";
-  reportRequest.resolve({status: "PASS", checks: []});
+  reportRequest.resolve(reportFor("project-a"));
   await render;
   assert.equal(content.innerHTML, "Cues page");
 });
@@ -245,7 +249,7 @@ test("Runtime renders usable controls before slow Preflight and keeps SHOW disab
     },
     loadProjectPreflight() { preflightReads++; return reportRequest.promise.then((report) => {
       Object.assign(ctx.state, {
-        runtimePreflightProjectID: "project-a", runtimePreflightUser: user,
+        runtimePreflightProjectID: "project-a", runtimePreflightUser: user, runtimePreflightCSRF: "token",
         runtimePreflight: report, runtimePreflightCheckedAt: Date.now(),
       });
       return report;
@@ -278,7 +282,7 @@ test("Runtime renders usable controls before slow Preflight and keeps SHOW disab
   assert.match(content.innerHTML, /CHECKING/);
   assert.match(content.innerHTML, /id="startShowButton"[^>]*disabled/);
 
-  reportRequest.resolve({status: "PASS", checks: []});
+  reportRequest.resolve(reportFor("project-a"));
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   assert.ok(runtimeReads >= 2);
@@ -702,12 +706,12 @@ test("Preflight reads with a reused credential cannot coalesce across different 
   const second = deferred();
   ctx.api = () => { calls.push("new"); return second.promise; };
   const latest = ctx.loadProjectPreflight("A");
-  pending.resolve({status: "PASS"});
+  pending.resolve(reportFor("A"));
   await first;
   const shared = ctx.loadProjectPreflight("A");
   assert.equal(calls.length, 2);
   assert.equal(state.runtimePreflight, undefined);
-  second.resolve({status: "WARN"});
+  second.resolve(reportFor("A", "WARN"));
   await Promise.all([latest, shared]);
   assert.equal(state.runtimePreflight.status, "WARN");
 });
@@ -1065,3 +1069,113 @@ for (const stage of ["cues", "validation"]) {
     assert.equal(messages.length, 1);
   });
 }
+
+function preflightFixture() {
+  const fixture = operatorFixture("runtime", preflightLoader + runtimeRenderer);
+  const {ctx, state} = fixture;
+  let now = 100000;
+  Object.assign(ctx, {projectPreflightRequests: new Map(), Date: {now: () => now, parse: Date.parse}});
+  Object.assign(state, {runtimePreflightFreshnessMs: 15000, runtimePreflightRequestGeneration: 0});
+  return {...fixture, advance: delta => { now += delta; }};
+}
+
+for (const [reason, patch] of Object.entries({
+  project: {project_id: "other"}, status: {status: "UNKNOWN"}, timestamp: {evaluated_at: "bad"},
+  snapshot: {runtime_snapshot_id: ""}, checks: {checks: null}, contradiction: {checks: [{status: "BLOCK"}]},
+  unrecognized: {checks: [{status: "SKIPPED"}]},
+})) {
+  test("Preflight rejects invalid " + reason + " evidence before caching", async () => {
+    const {ctx, state, pending} = preflightFixture();
+    const request = ctx.loadProjectPreflight("A");
+    pending.resolve({...reportFor("A"), ...patch});
+    await assert.rejects(request, /incomplete or inconsistent/);
+    assert.equal(state.runtimePreflightCheckedAt, 0);
+    assert.equal(ctx.projectPreflightRequests.size, 0);
+  });
+}
+
+test("an unpublished Project can still explain its blocking report", async () => {
+  const {ctx, state, pending} = preflightFixture();
+  const request = ctx.loadProjectPreflight("A");
+  pending.resolve({...reportFor("A", "BLOCK"), runtime_snapshot_id: undefined});
+  await request;
+  assert.equal(ctx.runtimePreflightIsFresh("A", state.user, ""), true);
+  assert.equal(ctx.runtimePreflightIsFresh("A", state.user, "new"), false);
+});
+
+test("the freshness window includes time spent waiting for the Hub", async () => {
+  const {ctx, state, pending, advance} = preflightFixture();
+  const request = ctx.loadProjectPreflight("A");
+  advance(14000);
+  pending.resolve(reportFor("A"));
+  await request;
+  const fresh = () => ctx.runtimePreflightIsFresh("A", state.user, "snapshot");
+  assert.equal(fresh(), true);
+  assert.equal(ctx.runtimePreflightIsFresh("A", state.user, "replacement"), false);
+  state.csrf = "rotated";
+  assert.equal(fresh(), false);
+  state.csrf = "session";
+  advance(1001);
+  assert.equal(fresh(), false);
+});
+
+for (const delta of [-1, 15001]) {
+  test("a reply outside the local time window is discarded at " + delta + " ms", async () => {
+    const {ctx, pending, advance} = preflightFixture();
+    const request = ctx.loadProjectPreflight("A");
+    advance(delta);
+    pending.resolve(reportFor("A"));
+    await assert.rejects(request, /expired/);
+  });
+}
+
+test("a newer review survives a late failure after leaving and returning to Runtime", async () => {
+  const {ctx, state, pending} = preflightFixture();
+  const older = ctx.loadProjectPreflight("A");
+  state.navigation = {};
+  ctx.api = async () => reportFor("A", "WARN");
+  await ctx.loadProjectPreflight("A");
+  pending.reject(Object.assign(new Error("denied"), {status: 403}));
+  await assert.rejects(older, /denied/);
+  assert.equal(state.runtimePreflight.status, "WARN");
+  assert.equal(ctx.runtimePreflightIsFresh("A", state.user, "snapshot"), true);
+});
+
+test("rejected access invalidates both the report and its timestamp", async () => {
+  const {ctx, state, pending} = preflightFixture();
+  state.runtimePreflight = reportFor("A");
+  state.runtimePreflightCheckedAt = 99999;
+  const request = ctx.loadProjectPreflight("A");
+  pending.reject(Object.assign(new Error("denied"), {status: 403}));
+  await assert.rejects(request, /denied/);
+  assert.equal(state.runtimePreflight, null);
+  assert.equal(state.runtimePreflightCheckedAt, 0);
+});
+
+test("SHOW is checked both before and after operator confirmation, without replay", async () => {
+  const {ctx, calls, state} = operatorFixture("runtime");
+  let confirmed = 0, fresh = true;
+  ctx.confirm = () => { confirmed++; fresh = false; return true; };
+  await ctx.startRuntime("SHOW", () => fresh);
+  await ctx.startRuntime("SHOW", () => fresh);
+  await ctx.startRuntime("SHOW");
+  assert.equal(calls.length, 0);
+  assert.equal(confirmed, 1);
+  assert.equal(state.pendingRuntimeStart, undefined);
+});
+
+test("Runtime connection loss disables SHOW and withdraws the earlier verdict", async () => {
+  const {ctx, state, pending} = preflightFixture();
+  state.runtimeRenderGeneration = 0;
+  const nodes = {startShowButton: {}, runtimePreflightVerdict: {}, runtimePreflightDetails: {}};
+  const issues = {};
+  ctx.content.querySelector = () => issues;
+  ctx.el = id => nodes[id];
+  const loading = ctx.renderRuntime();
+  pending.reject(new Error("connection lost"));
+  await assert.rejects(loading, /connection lost/);
+  assert.equal(nodes.startShowButton.disabled, true);
+  assert.match(nodes.runtimePreflightVerdict.textContent, /NOT CURRENT/);
+  assert.equal(issues.hidden, true);
+  assert.equal(state.runtimePreflightCheckedAt, 0);
+});

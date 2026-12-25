@@ -55,7 +55,7 @@ async function renderPreflightHarness(report) {
     },
   };
   await vm.runInNewContext(`${source}\nrenderPreflight()`, context);
-  return {content, downloaded, elements, listeners, anchor, get apiReads() { return apiReads; }};
+  return {context, content, downloaded, elements, listeners, anchor, get apiReads() { return apiReads; }};
 }
 
 test("Preflight downloads the exact evaluated report with a sanitized timestamped filename", async () => {
@@ -117,4 +117,77 @@ test("the report download control has an Arabic label", () => {
   assert.ok(localization.includes("Companion inventory lists this exact name. This does not verify Ableton receipt or external execution; use an attended non-show test for end-to-end evidence."));
   assert.match(localization, /"Draft lighting configuration differs from published Snapshot":/);
   assert.ok(localization.includes("Runtime execution remains bound to the immutable published Snapshot"));
+});
+
+const restricted = {status: "BLOCK", project_id: "show-a", evaluated_at: "2026-11-14T02:00:00Z",
+  checks: [], roles: [], media: [], storage: {state: "HEALTHY", status: "PASS"}};
+
+test("a restricted BLOCK never implies zero blockers or no media dependencies", async () => {
+  const ui = await renderPreflightHarness(restricted);
+  assert.match(ui.content.innerHTML, /Some Preflight details are unavailable/);
+  assert.doesNotMatch(ui.content.innerHTML, /Blocking checks<\/span><span class="value">0/);
+  assert.doesNotMatch(ui.content.innerHTML, /No required media in this Runtime Snapshot/);
+});
+
+test("review sorts blockers first without changing downloaded evidence", async () => {
+  const report = {...restricted, checks: [
+    {status: "PASS", summary: "first pass"},
+    {status: "WARN", summary: "second warning", category: "clock"},
+    {status: "BLOCK", summary: "third blocker", category: "storage"},
+    {status: "BLOCK", summary: "fourth blocker", key: "midi.destination.1", category: "companion"},
+  ]};
+  const before = structuredClone(report);
+  const ui = await renderPreflightHarness(report);
+  const html = ui.content.innerHTML;
+  assert.ok(html.indexOf("third blocker") < html.indexOf("fourth blocker"));
+  assert.ok(html.indexOf("fourth blocker") < html.indexOf("second warning"));
+  assert.ok(html.indexOf("second warning") < html.indexOf("first pass"));
+  assert.match(html, /Check writable storage/);
+  assert.match(html, /Check the exact MIDI destination/);
+  ui.listeners.get("exportPreflight:click")();
+  assert.deepEqual(JSON.parse(ui.downloaded.blob.parts[0]), before);
+});
+
+test("severity filtering is local, counts visible findings and keeps report order", async () => {
+  const ui = await renderPreflightHarness(restricted);
+  const rows = ["BLOCK", "WARN", "PASS"].map(preflightStatus => ({dataset: {preflightStatus}}));
+  ui.context.document.querySelectorAll = () => rows;
+  for (const [choice, count] of [["ISSUES", 2], ["BLOCK", 1], ["WARN", 1], ["PASS", 1], ["ALL", 3]]) {
+    ui.elements.get("preflightSeverity").value = choice;
+    ui.listeners.get("preflightSeverity:change")();
+    assert.equal(rows.filter(row => !row.hidden).length, count);
+    assert.equal(ui.elements.get("preflightVisible").textContent, count + " / 3");
+  }
+  assert.equal(ui.apiReads, 1);
+});
+
+for (const change of ["user", "navigation", "csrf", "project", "preflightRenderGeneration"]) {
+  test("retired report cannot export after a change of " + change, async () => {
+    const ui = await renderPreflightHarness(restricted);
+    ui.context.state[change] = {};
+    ui.listeners.get("exportPreflight:click")();
+    assert.equal(ui.downloaded.clicked, false);
+  });
+}
+
+test("an expired report retires its verdict and download even before the timer fires", async () => {
+  const ui = await renderPreflightHarness(restricted);
+  Object.assign(ui.context.state, {runtimePreflightCheckedAt: Date.now() - 16000, runtimePreflightFreshnessMs: 15000});
+  ui.listeners.get("exportPreflight:click")();
+  assert.equal(ui.downloaded.clicked, false);
+  assert.equal(ui.elements.get("exportPreflight").disabled, true);
+  assert.match(ui.elements.get("preflightLiveStatus").textContent, /expired/);
+});
+
+test("a denied refresh clears earlier detail and prevents download from the prior report", async () => {
+  const ui = await renderPreflightHarness(restricted);
+  const old = ui.listeners.get("exportPreflight:click");
+  const state = ui.context.state;
+  Object.assign(state, {runtimePreflight: restricted, runtimePreflightProjectID: "show-a", runtimePreflightUser: state.user});
+  ui.context.loadProjectPreflight = async () => { throw Object.assign(new Error("denied"), {status: 403}); };
+  await assert.rejects(ui.context.renderPreflight(), /denied/);
+  assert.match(ui.content.innerHTML, /retryPreflight/);
+  assert.doesNotMatch(ui.content.innerHTML, /exportPreflight/);
+  old();
+  assert.equal(ui.downloaded.clicked, false);
 });

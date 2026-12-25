@@ -272,6 +272,29 @@
       if (document.getElementById("startShowButton").disabled !== (role === "VIEWER")) {
         throw new Error(`${role} SHOW entry enabled state is incorrect`);
       }
+      if (role === "TECHNICIAN") {
+        const original = state.runtimePreflight;
+        const before = apiMutations.length;
+        stopRuntimePolling();
+        try {
+          state.runtimePreflight = {...original, runtime_snapshot_id: "superseded"};
+          await renderRuntime(false, {refreshPreflight: false});
+          if (!document.getElementById("startShowButton").disabled ||
+              !document.getElementById("runtimePreflightVerdict").textContent.includes("NOT CURRENT")) {
+            throw new Error("A PASS from a different Snapshot enabled SHOW");
+          }
+          state.runtimePreflight = {...original, status: "BLOCK", checks: []};
+          await renderRuntime(false, {refreshPreflight: false});
+          if (!document.getElementById("startShowButton").disabled ||
+              document.getElementById("content").textContent.includes("No current Preflight issues.")) {
+            throw new Error("A restricted blocking report displayed as ready");
+          }
+        } finally {
+          state.runtimePreflight = original;
+          await renderRuntime(true);
+        }
+        if (apiMutations.length !== before) throw new Error("Reviewing Preflight caused a mutation");
+      }
       await assertResponsiveAtAllWidths(`${role} inactive Runtime workspace`);
       if (role === "VIEWER") return;
 

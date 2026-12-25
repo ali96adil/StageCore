@@ -18,6 +18,10 @@ const state = {
   runtimePollInFlight: false,
   runtimePreflightProjectID: "",
   runtimePreflightUser: null,
+  runtimePreflightCSRF: "",
+  runtimePreflightRequestNavigation: null,
+  runtimePreflightRequestUser: null,
+  runtimeExpiryTimer: null,
   runtimePreflight: null,
   runtimePreflightCheckedAt: 0,
   runtimePreflightFreshnessMs: 15000,
@@ -45,23 +49,52 @@ function loadProjectPreflight(projectID) {
   const csrf = state.csrf;
   const user = state.user;
   const key = `${csrf}\u001f${projectID}`;
+  const navigation = state.navigation;
   const existing = projectPreflightRequests.get(key);
-  if (existing && existing.user === user) return existing.promise;
-  const request = api(`/api/v1/projects/${encodeURIComponent(projectID)}/preflight`)
+  if (existing && existing.user === user && existing.navigation === navigation) return existing.promise;
+  // Measure from request start. A delayed reply must not buy extra time
+  // and the browser clock need not agree with the offline Hub clock.
+  const startedAt = Date.now();
+  const current = () => state.csrf === csrf && state.user === user &&
+    state.navigation === navigation && state.project?.project_id === projectID &&
+    projectPreflightRequests.get(key)?.promise === request;
+  const signal = globalThis.AbortSignal?.timeout?.(state.runtimePreflightFreshnessMs || 15000);
+  const request = api(`/api/v1/projects/${encodeURIComponent(projectID)}/preflight`, {signal})
     .then((report) => {
-      if (state.csrf === csrf && state.user === user && state.project?.project_id === projectID) {
+      const ranks = ["PASS", "WARN", "BLOCK"];
+      const rank = ranks.indexOf(report?.status);
+      if (report?.project_id !== projectID || rank < 0 || !Array.isArray(report.checks) ||
+          !Number.isFinite(Date.parse(report.evaluated_at)) ||
+          (!report.runtime_snapshot_id && report.status !== "BLOCK") ||
+          report.checks.some(item => !ranks.includes(item?.status) || ranks.indexOf(item.status) > rank)) {
+        throw new Error("Preflight report is incomplete or inconsistent. Refresh before SHOW.");
+      }
+      const age = Date.now() - startedAt;
+      if (age < 0 || age > state.runtimePreflightFreshnessMs) {
+        throw new Error("Preflight response expired. Check the Hub connection and refresh.");
+      }
+      if (current()) {
+        state.runtimePreflightCSRF = csrf;
         state.runtimePreflightProjectID = projectID;
         state.runtimePreflightUser = user;
         state.runtimePreflight = report;
-        state.runtimePreflightCheckedAt = Date.now();
+        state.runtimePreflightCheckedAt = startedAt;
         state.runtimePreflightRetryAfter = 0;
       }
       return report;
     })
+    .catch(error => {
+      if (current()) {
+        state.runtimePreflightCheckedAt = 0;
+        if ([401, 403, 404].includes(error.status)) state.runtimePreflight = null;
+      }
+      if (error.name === "TimeoutError") throw new Error("Preflight response expired. Check the Hub connection and refresh.");
+      throw error;
+    })
     .finally(() => {
       if (projectPreflightRequests.get(key)?.promise === request) projectPreflightRequests.delete(key);
     });
-  projectPreflightRequests.set(key, { user, promise: request });
+  projectPreflightRequests.set(key, { user, navigation, promise: request });
   return request;
 }
 
@@ -181,6 +214,10 @@ function clearOperatorProjectState() {
   state.runtimeForceExitAvailable = false;
   state.runtimePreflight = null;
   state.runtimePreflightUser = null;
+  state.runtimePreflightCSRF = "";
+  state.runtimePreflightCheckedAt = 0;
+  state.runtimePreflightRequestNavigation = null;
+  state.runtimePreflightRequestUser = null;
   state.runtimePreflightRefreshing = false;
   state.runtimePreflightRequestKey = "";
   state.runtimePreflightRetryAfter = 0;
@@ -1747,44 +1784,48 @@ function runtimeRenderIsCurrent(generation, user, projectID) {
     encodeURIComponent(state.project?.project_id || "") === projectID;
 }
 
-function runtimePreflightIsFresh(projectID, user, now = Date.now()) {
+function runtimePreflightIsFresh(projectID, user, snapshotID, now = Date.now()) {
   const age = now - state.runtimePreflightCheckedAt;
   return state.runtimePreflightProjectID === projectID && state.runtimePreflightUser === user &&
-    !!state.runtimePreflight && state.runtimePreflightCheckedAt > 0 &&
+    state.runtimePreflightCSRF === state.csrf && state.runtimePreflight?.project_id === projectID &&
+    (state.runtimePreflight.runtime_snapshot_id || "") === (snapshotID || "") &&
+    ["PASS", "WARN", "BLOCK"].includes(state.runtimePreflight.status) &&
+    state.runtimePreflightCheckedAt > 0 &&
     age >= 0 && age <= state.runtimePreflightFreshnessMs;
 }
 
-function refreshRuntimePreflight(projectID, user) {
-  const csrf = state.csrf;
-  const requestKey = `${state.csrf}\u001f${projectID}`;
-  if (state.runtimePreflightRequestKey === requestKey && state.runtimePreflightRefreshing) return;
-  if (state.runtimePreflightRequestKey === requestKey && Date.now() < state.runtimePreflightRetryAfter) return;
+function refreshRuntimePreflight(projectID, user, snapshotID = "") {
+  const {csrf, navigation} = state;
+  const requestKey = JSON.stringify([csrf, projectID, snapshotID]);
+  const sameScope = state.runtimePreflightRequestKey === requestKey &&
+    state.runtimePreflightRequestNavigation === navigation && state.runtimePreflightRequestUser === user;
+  if (sameScope && (state.runtimePreflightRefreshing || Date.now() < state.runtimePreflightRetryAfter)) return;
   const requestGeneration = ++state.runtimePreflightRequestGeneration;
   state.runtimePreflightRequestKey = requestKey;
+  state.runtimePreflightRequestNavigation = navigation;
+  state.runtimePreflightRequestUser = user;
   state.runtimePreflightRefreshing = true;
-  loadProjectPreflight(projectID).then(() => {
+  const finish = failed => {
     if (state.runtimePreflightRequestGeneration !== requestGeneration) return;
-    if (state.user !== user || state.csrf !== csrf || state.project?.project_id !== projectID) {
-      state.runtimePreflightRefreshing = false;
-      state.runtimePreflightRequestKey = "";
-      return;
-    }
     state.runtimePreflightRefreshing = false;
-    state.runtimePreflightRetryAfter = 0;
-    if (state.page === "runtime") renderRuntime(false, { refreshPreflight: false }).catch(() => {});
-  }).catch(() => {
-    if (state.runtimePreflightRequestGeneration !== requestGeneration) return;
-    if (state.user !== user || state.csrf !== csrf || state.project?.project_id !== projectID) {
-      state.runtimePreflightRefreshing = false;
-      state.runtimePreflightRequestKey = "";
-      return;
-    }
-    state.runtimePreflightRefreshing = false;
-    state.runtimePreflightRetryAfter = Date.now() + state.runtimePreflightFreshnessMs;
-    state.runtimePreflight = null;
-    state.runtimePreflightCheckedAt = 0;
-    if (state.page === "runtime") renderRuntime(false, { refreshPreflight: false }).catch(() => {});
-  });
+    if (state.user !== user || state.csrf !== csrf || state.navigation !== navigation ||
+        state.project?.project_id !== projectID || state.page !== "runtime") return;
+    state.runtimePreflightRetryAfter = failed ? Date.now() + state.runtimePreflightFreshnessMs : 0;
+    if (failed) state.runtimePreflightCheckedAt = 0;
+    renderRuntime(false, { refreshPreflight: false }).catch(() => {});
+  };
+  loadProjectPreflight(projectID).then(() => finish(false), () => finish(true));
+}
+
+function retireRuntimeReadiness(message) {
+  const button = el("startShowButton");
+  if (button) button.disabled = true;
+  const verdict = el("runtimePreflightVerdict");
+  if (verdict) verdict.textContent = "Preflight: NOT CURRENT";
+  const details = el("runtimePreflightDetails");
+  if (details) details.textContent = message;
+  const issues = content.querySelector(".runtime-readiness-issues");
+  if (issues) issues.hidden = true;
 }
 
 async function renderRuntime(startPolling = false, options = {}) {
@@ -1794,12 +1835,21 @@ async function renderRuntime(startPolling = false, options = {}) {
   const projectID = encodeURIComponent(rawProjectID);
   const renderGeneration = ++state.runtimeRenderGeneration;
   const refreshPreflight = options.refreshPreflight !== false;
-  const runtime = await api(`/api/v1/projects/${projectID}/runtime`);
+  let runtime;
+  try { runtime = await api(`/api/v1/projects/${projectID}/runtime`); }
+  catch (error) {
+    if (state.csrf !== csrf || state.navigation !== navigation ||
+        !runtimeRenderIsCurrent(renderGeneration, user, projectID)) return;
+    state.runtimePreflightCheckedAt = 0;
+    retireRuntimeReadiness("Runtime unavailable. Reconnect and refresh before SHOW.");
+    throw error;
+  }
   if (state.csrf !== csrf || state.navigation !== navigation) return;
   if (!runtimeRenderIsCurrent(renderGeneration, user, projectID)) return;
-  const preflightFresh = runtimePreflightIsFresh(rawProjectID, user);
+  const snapshotID = runtime.runtime_snapshot?.runtime_snapshot_id || "";
+  const preflightFresh = runtimePreflightIsFresh(rawProjectID, user, snapshotID);
   const preflight = preflightFresh ? state.runtimePreflight : null;
-  if (refreshPreflight && !preflightFresh) refreshRuntimePreflight(rawProjectID, user);
+  if (refreshPreflight && !preflightFresh) refreshRuntimePreflight(rawProjectID, user, snapshotID);
   const active = runtime.session;
   setShowSessionPresentation(active?.type === "SHOW" || runtime.mode === "SHOW");
   const ended = state.runtimeEndedRehearsal;
@@ -1855,11 +1905,13 @@ async function renderRuntime(startPolling = false, options = {}) {
   const showBlocked = !preflightFresh || !preflight || preflight.status === "BLOCK";
   const runtimeIssues = (preflight?.checks || []).filter((check) => check.status !== "PASS");
   const runtimeIssueGroups = groupRuntimeReadinessIssues(preflight?.checks || []);
+  const undisclosed = preflightFresh && preflight.status !== "PASS" &&
+    !runtimeIssues.some(check => check.status === preflight.status);
   const runtimeIssueMarkup = runtimeIssueGroups.length
     ? `<section class="card runtime-readiness-issues">
         <div class="section-title-row">
           <div>
-            <h3>Runtime readiness · degraded operation allowed</h3>
+            <h3>${preflight.status === "BLOCK" ? "Runtime readiness · SHOW blocked" : "Runtime readiness · degraded operation allowed"}</h3>
             <p class="muted">WARN means degraded live operation is allowed: healthy outputs continue and unavailable Actions are recorded without stopping later Actions unless FAIL_CUE is explicit. Repeated offline / stale Snapshot / stale network observations are grouped by affected resource below.</p>
           </div>
           ${pill(
@@ -1883,7 +1935,7 @@ async function renderRuntime(startPolling = false, options = {}) {
           </div>`).join("")}
         </div>
       </section>`
-    : `<section class="card runtime-readiness-issues">
+    : undisclosed ? "" : `<section class="card runtime-readiness-issues">
         <div class="section-title-row"><div><h3>Runtime readiness</h3><p class="muted">${preflightFresh ? "No current Preflight issues." : "A fresh live Preflight report is required before SHOW can start."}</p></div>${pill(preflightFresh ? "READY" : (state.runtimePreflightRefreshing ? "CHECKING" : "NOT CURRENT"), preflightFresh ? "good" : "warn")}</div>
       </section>`;
   content.innerHTML = `
@@ -1910,8 +1962,8 @@ async function renderRuntime(startPolling = false, options = {}) {
         ${!active ? `
           <p class="muted">Runtime is in EDIT mode.</p>
           <div class="message ${preflight?.status === "BLOCK" ? "error" : preflight?.status === "WARN" || !preflightFresh ? "warn" : ""}">
-            <strong>Preflight: ${esc(preflight?.status || (state.runtimePreflightRefreshing ? "CHECKING" : "NOT CURRENT"))}</strong>
-            <span> · ${preflightFresh ? `${esc(blockers)} critical issue(s) · ${esc(warnings)} warning(s) · advisory for live start` : "Waiting for the current live Hub report; SHOW stays disabled."}</span>
+            <strong id="runtimePreflightVerdict">Preflight: ${esc(preflight?.status || (state.runtimePreflightRefreshing ? "CHECKING" : "NOT CURRENT"))}</strong>
+            <span id="runtimePreflightDetails"> · ${undisclosed ? "See full Preflight report" : showBlocked && preflightFresh ? "SHOW blocked" : preflightFresh ? `${esc(blockers)} critical issue(s) · ${esc(warnings)} warning(s) · advisory for live start` : "Waiting for the current live Hub report; SHOW stays disabled."}</span>
             <button id="runtimeOpenPreflight" class="button ghost" type="button">Open Preflight</button>
           </div>
           <label>${esc(rehearsalLabel)}
@@ -1958,11 +2010,29 @@ async function renderRuntime(startPolling = false, options = {}) {
     ${endedRehearsal && !active ? '<button id="runtimeRehearsalSummary" class="button" type="button">Review ended rehearsal</button>' : ""}
     ${mayReviewTiming ? '<button id="runtimeRehearsalApproval" class="button ghost" type="button">Review timing approval</button>' : ""}
     ${receiptMarkup}
+    ${undisclosed ? `<div class="message ${showBlocked ? "error" : "warn"}">${pill(preflight.status, showBlocked ? "bad" : "warn")} <span>Some Preflight details are unavailable. Ask an Owner to review the full report.</span></div>` : ""}
     ${runtimeIssueMarkup}`;
 
   el("runtimeOpenPreflight")?.addEventListener("click", () => navigate("preflight"));
   el("startRehearsalButton")?.addEventListener("click", () => startRuntime("REHEARSAL"));
-  el("startShowButton")?.addEventListener("click", () => startRuntime("SHOW"));
+  const showButton = el("startShowButton");
+  if (state.runtimeExpiryTimer) clearTimeout(state.runtimeExpiryTimer);
+  if (showButton && preflightFresh && typeof setTimeout === "function") {
+    state.runtimeExpiryTimer = setTimeout(() => {
+      if (!showButton.isConnected || state.navigation !== navigation || state.page !== "runtime") return;
+      retireRuntimeReadiness("Report expired. Refresh before making a SHOW decision.");
+    }, Math.max(0, state.runtimePreflightFreshnessMs - (Date.now() - state.runtimePreflightCheckedAt) + 1));
+  }
+  showButton?.addEventListener("click", event => {
+    const button = event.currentTarget;
+    if (!button.isConnected || state.navigation !== navigation || state.user !== user || state.csrf !== csrf) return;
+    const reviewed = () => button.isConnected && !button.disabled && canRuntime() && !!snapshotID &&
+      state.page === "runtime" && state.navigation === navigation && state.csrf === csrf &&
+      state.project?.project_id === rawProjectID && state.user === user &&
+      preflight && preflight === state.runtimePreflight && preflight.status !== "BLOCK" &&
+      runtimePreflightIsFresh(rawProjectID, user, snapshotID);
+    return startRuntime("SHOW", reviewed);
+  });
   el("editBlackoutButton")?.addEventListener("click", () => setProjectBlackoutRuntime(true));
   el("editBlackoutClearButton")?.addEventListener("click", () => setProjectBlackoutRuntime(false));
   el("goButton")?.addEventListener("click", () => goRuntime(projectID, runtime));
@@ -1995,10 +2065,17 @@ async function renderRuntime(startPolling = false, options = {}) {
   if (startPolling) startRuntimePolling();
 }
 
-async function startRuntime(mode) {
+async function startRuntime(mode, reviewed) {
   const origin = captureOperatorView("runtime");
   if (!origin() || state.pendingRuntimeStart?.()) return;
+  const expired = () => {
+    if (mode !== "SHOW" || reviewed?.()) return false;
+    if (origin()) renderRuntime(false).catch(() => {});
+    return true;
+  };
+  if (expired()) return;
   if (mode === "SHOW" && !confirm("Enter SHOW mode? Operational readiness warnings are advisory: healthy outputs continue, unavailable outputs stay visible as degraded, and their Actions do not stop later Actions unless FAIL_CUE is explicit. Structural Preflight BLOCK conditions still prevent SHOW entry.")) return;
+  if (!origin() || expired()) return;
   const viewCurrent = () => origin() && state.pendingRuntimeStart === viewCurrent;
   state.pendingRuntimeStart = viewCurrent;
   try {
