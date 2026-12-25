@@ -14,6 +14,13 @@ const scFileCopy = {
   searchPlaceholder: { en: "Name or original filename", "ar-IQ": "اسم الملف أو الاسم الأصلي" },
   searchButton: { en: "Search", "ar-IQ": "بحث" },
   clearSearch: { en: "Clear", "ar-IQ": "مسح" },
+  first: { en: "First page", "ar-IQ": "الصفحة الأولى" },
+  previous: { en: "Previous page", "ar-IQ": "الصفحة السابقة" },
+  page: { en: "Page", "ar-IQ": "الصفحة" },
+  retry: { en: "Retry listing", "ar-IQ": "إعادة تحميل الملفات" },
+  loading: { en: "Loading files…", "ar-IQ": "جاري تحميل الملفات…" },
+  uploading: { en: "Uploading…", "ar-IQ": "جاري الرفع…" },
+  invalidSize: { en: "Choose a nonempty file up to 1 GiB.", "ar-IQ": "اختار ملف غير فارغ حجمه لحد 1 غيغابايت." },
   next: { en: "Next page", "ar-IQ": "الصفحة التالية" },
   download: { en: "Download", "ar-IQ": "تنزيل" },
   name: { en: "Name", "ar-IQ": "الاسم" },
@@ -84,10 +91,12 @@ async function scFilesUpdateForProject(projectID) {
     scFilesNav.classList.remove("hidden");
   } catch (error) {
     if (generation !== scFilesProbeGeneration || !scFilesScopeIsCurrent(scope)) return;
-    if (error?.status === 403 || error?.status === 404) {
+    if ([401, 403, 404].includes(error?.status)) {
       // Discard any listing still in flight when read access is denied.
       ++scFilesRenderGeneration;
       scope.search = "";
+      scope.page = null;
+      scope.revocation = {};
       if (state.page === "files") showScopedFilesUnavailable();
     }
     // Includes 404 (feature disabled, Project absent or denied), 401 revoked,
@@ -95,15 +104,31 @@ async function scFilesUpdateForProject(projectID) {
   }
 }
 
-async function renderScopedProjectFiles(cursor = "", rawSearch) {
+function scFilesUploadState(scope) {
+  if (!scFilesScopeIsCurrent(scope) || state.page !== "files" ||
+      !scope.page || scope.page.navigation !== state.navigation) return;
+  const button = el("projectFileUploadButton");
+  if (!button) return;
+  button.disabled = !!scope.uploading || !!scope.uncertain;
+  button.textContent = scFileT(scope.uploading ? "uploading" : "upload");
+  const notice = el("projectFileUploadNotice");
+  if (notice) notice.textContent = scope.uncertain ? scFileT("uploadUncertain") : "";
+}
+
+async function renderScopedProjectFiles(cursor = "", rawSearch, previous = []) {
   const generation = ++scFilesRenderGeneration;
   const projectID = state.project?.project_id;
   const scope = scFilesScopeFor(projectID);
   if (!projectID || !scope.user || state.page !== "files") return;
-  const current = () => generation === scFilesRenderGeneration &&
-    scFilesScopeIsCurrent(scope) && state.page === "files";
+  const {navigation} = state;
+  const {revocation, uncertain} = scope;
+  const active = () => scFilesScopeIsCurrent(scope) && state.page === "files" &&
+    state.navigation === navigation && scope.revocation === revocation;
+  const current = () => generation === scFilesRenderGeneration && active();
   const search = String(rawSearch ?? scope.search).trim();
   scope.search = search;
+  scope.page = {cursor, previous, navigation};
+  content.innerHTML = `<p role="status">${esc(scFileT("loading"))}</p>`;
   try {
     const base = `/api/v1/projects/${encodeURIComponent(projectID)}/files`;
     const query = new URLSearchParams({page_size: "100", cursor});
@@ -111,9 +136,13 @@ async function renderScopedProjectFiles(cursor = "", rawSearch) {
     const payload = await api(`${base}?${query}`);
     if (!current()) return;
     const workspace = payload?.workspace;
-    if (!payload?.scoped || workspace?.project_id !== projectID ||
-        !Array.isArray(workspace.files)) throw new Error("Invalid scoped Project Files response");
+    if (payload?.scoped !== true || workspace?.project_id !== projectID ||
+        !Array.isArray(workspace.files) ||
+        (workspace.next_cursor && (typeof workspace.next_cursor !== "string" ||
+          workspace.next_cursor === cursor || previous.includes(workspace.next_cursor)))) throw new Error("Invalid scoped Project Files response");
 
+    // Only a listing started after an uncertain POST can release the retry lock.
+    if (uncertain && scope.uncertain === uncertain) scope.uncertain = null;
     const rows = workspace.files;
     const counts = { AUDIO: 0, VIDEO: 0, IMAGE: 0, OTHER: 0 };
     for (const item of rows) {
@@ -169,20 +198,31 @@ async function renderScopedProjectFiles(cursor = "", rawSearch) {
           <label>${esc(scFileT("chooseFile"))}<input id="projectFileUploadInput" type="file" required></label>
           <label>${esc(scFileT("assetName"))}<input id="projectFileAssetName" type="text" maxlength="160"></label>
           <p class="muted">${esc(scFileT("uploadLimit"))}</p>
+          <p id="projectFileUploadNotice" role="status" aria-live="polite"></p>
           <button id="projectFileUploadButton" class="button primary" type="submit">${esc(scFileT("upload"))}</button>
         </form>` : ""}
         ${table}
-        ${workspace.next_cursor ? `<button id="nextScopedFiles" class="button" type="button">${esc(scFileT("next"))}</button>` : ""}
+        ${previous.length || workspace.next_cursor ? `<nav class="toolbar scoped-files-pages" aria-label="${esc(scFileT("title"))}">
+          ${previous.length ? `<button id="firstScopedFiles" class="button" type="button">${esc(scFileT("first"))}</button>
+            <button id="previousScopedFiles" class="button" type="button">${esc(scFileT("previous"))}</button>` : ""}
+          <span role="status">${esc(scFileT("page"))} ${previous.length + 1}</span>
+          ${workspace.next_cursor ? `<button id="nextScopedFiles" class="button" type="button">${esc(scFileT("next"))}</button>` : ""}
+        </nav>` : ""}
       </section>`;
     // The form is replaced on every search, while the POST can still be running.
     const button = el("projectFileUploadButton");
-    if (button) button.disabled = !!scope.uploading;
+    scFilesUploadState(scope);
     el("projectFileUploadForm")?.addEventListener("submit", async (event) => {
       event.preventDefault();
       const file = el("projectFileUploadInput")?.files?.[0];
-      if (!current() || !file || !button || button.disabled || scope.uploading) return;
+      if (!current() || payload.upload_available !== true || !file || !button ||
+          button.disabled || scope.uploading || scope.uncertain) return;
+      if (file.size <= 0 || file.size > 1024 ** 3) {
+        setMessage(globalMessage, scFileT("invalidSize"), "error");
+        return;
+      }
       scope.uploading = true;
-      button.disabled = true;
+      scFilesUploadState(scope);
       let failure;
       try {
         await api(base, {
@@ -199,8 +239,22 @@ async function renderScopedProjectFiles(cursor = "", rawSearch) {
       } finally {
         scope.uploading = false;
       }
-      if (!scFilesScopeIsCurrent(scope) || state.page !== "files") return;
-      const uncertain = failure && (!failure.status || failure.payload?.effect_may_have_been_committed === true);
+      if (!scFilesScopeIsCurrent(scope)) return;
+      const uncertain = failure && (!failure.status || failure.status >= 500 || failure.status === 408 ||
+        failure.payload?.effect_may_have_been_committed === true || failure.payload?.effect_may_be_committed === true);
+      if (uncertain) scope.uncertain = {};
+      scFilesUploadState(scope);
+      if (!active()) return;
+      if (failure?.status === 401) {
+        ++scFilesProbeGeneration;
+        ++scFilesRenderGeneration;
+        scope.page = null;
+        scope.search = "";
+        scope.revocation = {};
+        scFilesNav.classList.add("hidden");
+        showScopedFilesUnavailable();
+        return;
+      }
       const denied = failure?.status === 403 || failure?.status === 404;
       if (failure && (current() || uncertain || denied)) {
         setMessage(globalMessage, uncertain ? scFileT("uploadUncertain") :
@@ -212,9 +266,6 @@ async function renderScopedProjectFiles(cursor = "", rawSearch) {
         await renderScopedProjectFiles();
       } else if (!failure && current()) {
         await renderScopedProjectFiles("", search);
-      } else if (!uncertain) {
-        const activeButton = el("projectFileUploadButton");
-        if (activeButton) activeButton.disabled = false;
       }
     });
     el("projectFileSearchForm")?.addEventListener("submit", (event) => {
@@ -222,28 +273,40 @@ async function renderScopedProjectFiles(cursor = "", rawSearch) {
       if (current()) renderScopedProjectFiles("", el("projectFileSearchInput")?.value || "");
     });
     el("clearProjectFileSearch")?.addEventListener("click", () => current() && renderScopedProjectFiles("", ""));
+    el("firstScopedFiles")?.addEventListener("click", () => current() && renderScopedProjectFiles("", search));
+    el("previousScopedFiles")?.addEventListener("click", () =>
+      current() && previous.length && renderScopedProjectFiles(previous.at(-1), search, previous.slice(0, -1)));
     el("nextScopedFiles")?.addEventListener("click", (event) => {
       if (!current()) return;
       event.currentTarget.disabled = true;
-      renderScopedProjectFiles(workspace.next_cursor, search);
+      return renderScopedProjectFiles(workspace.next_cursor, search, [...previous, cursor]);
     });
     el("refreshScopedFiles")?.addEventListener("click", () => {
-      if (current()) renderScopedProjectFiles("", search);
+      if (current()) return renderScopedProjectFiles(cursor, search, previous);
     });
   } catch (error) {
     if (!current()) return;
-    if (error.status === 404 || error.status === 403) {
+    const denied = [401, 403, 404].includes(error.status);
+    if (denied) {
       // An older availability response must not restore denied navigation.
       ++scFilesProbeGeneration;
       scope.search = "";
+      scope.page = null;
+      scope.revocation = {};
       scFilesNav.classList.add("hidden");
     }
-    showScopedFilesUnavailable(error.payload?.error_code === "PROJECT_FILES_PAGINATION_REQUIRED");
+    showScopedFilesUnavailable(error.payload?.error_code === "PROJECT_FILES_PAGINATION_REQUIRED", !denied);
+    if (!denied) {
+      el("retryScopedFiles")?.addEventListener("click", () => current() && renderScopedProjectFiles(cursor, search, previous));
+      el("firstScopedFiles")?.addEventListener("click", () => current() && renderScopedProjectFiles("", search));
+    }
   }
 }
 
-function showScopedFilesUnavailable(pagination = false) {
-  content.innerHTML = `<section class="card"><p class="muted">${esc(scFileT(pagination ? "pagination" : "unavailable"))}</p></section>`;
+function showScopedFilesUnavailable(pagination = false, retry = false) {
+  content.innerHTML = `<section class="card"><p class="muted">${esc(scFileT(pagination ? "pagination" : "unavailable"))}</p>
+    ${retry ? `<div class="toolbar"><button class="button" id="retryScopedFiles" type="button">${esc(scFileT("retry"))}</button>
+      <button class="button" id="firstScopedFiles" type="button">${esc(scFileT("first"))}</button></div>` : ""}</section>`;
 }
 
 scFilesNav.addEventListener("click", () => {
@@ -252,5 +315,8 @@ scFilesNav.addEventListener("click", () => {
 });
 el("languageSelect")?.addEventListener("change", () => {
   scFilesNav.textContent = scFileT("nav");
-  if (state.page === "files" && state.project) renderScopedProjectFiles();
+  if (state.page !== "files" || !state.project) return;
+  const page = scFilesScope && scFilesScopeIsCurrent(scFilesScope) ? scFilesScope.page : null;
+  if (page && page.navigation === state.navigation) renderScopedProjectFiles(page.cursor, undefined, page.previous);
+  else renderScopedProjectFiles();
 });

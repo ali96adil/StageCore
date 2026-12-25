@@ -335,3 +335,136 @@ test("An upload denial in the old session cannot refresh or message the new sess
   assert.deepEqual(messages, []);
   assert.equal(context.content.innerHTML, "new session");
 });
+
+async function pagedFiles() {
+  const {context, payload} = await renderProjectFiles("en");
+  const calls = [];
+  const listeners = new Map();
+  context.el = id => id === "languageSelect" ? {value: "en"} :
+    {addEventListener(type, handler) { listeners.set(id, handler); }};
+  context.api = async (path, options) => {
+    assert.equal(options, undefined);
+    const params = new URLSearchParams(path.split("?")[1]);
+    const cursor = params.get("cursor");
+    calls.push([cursor, params.get("q")]);
+    return {...payload, workspace: {...payload.workspace, next_cursor: ({"": "p+2", "p+2": "p/3"})[cursor]}};
+  };
+  await context.renderScopedProjectFiles("", "opening & title");
+  return {context, calls, listeners, click: id => listeners.get(id)({currentTarget: {}})};
+}
+
+test("Next, refresh, previous and first page refetch exact scoped cursors with the same search", async () => {
+  const h = await pagedFiles();
+  for (const id of ["nextScopedFiles", "refreshScopedFiles", "nextScopedFiles", "previousScopedFiles", "firstScopedFiles"]) {
+    await h.click(id);
+  }
+  assert.deepEqual(h.calls, ["", "p+2", "p+2", "p/3", "p+2", ""].map(key => [key, "opening & title"]));
+  assert.doesNotMatch(h.context.content.innerHTML, /previousScopedFiles/);
+});
+
+test("stale pagination events cannot cross a navigation or a new search", async () => {
+  const h = await pagedFiles();
+  const stale = h.listeners.get("nextScopedFiles");
+  await h.context.renderScopedProjectFiles("", "new");
+  stale({currentTarget: {}});
+  h.context.state.navigation = {};
+  await h.click("nextScopedFiles");
+  assert.equal(h.calls.length, 2);
+});
+
+test("a cursor cycle fails closed and supports restarting from the first page", async () => {
+  const h = await pagedFiles();
+  const api = h.context.api;
+  h.context.api = async path => {
+    const payload = await api(path);
+    payload.workspace.next_cursor = "p+2";
+    return payload;
+  };
+  await h.click("nextScopedFiles");
+  assert.doesNotMatch(h.context.content.innerHTML, /Opening audio/);
+  assert.match(h.context.content.innerHTML, /retryScopedFiles/);
+  await h.click("firstScopedFiles");
+  assert.match(h.context.content.innerHTML, /Opening audio/);
+});
+
+test("an expired cursor can restart the same search without any upload", async () => {
+  const h = await pagedFiles();
+  const api = h.context.api;
+  h.context.api = async () => { throw {status: 400, payload: {error_code: "PROJECT_FILES_CURSOR_INVALID"}}; };
+  await h.click("nextScopedFiles");
+  assert.match(h.context.content.innerHTML, /firstScopedFiles/);
+  h.context.api = api;
+  await h.click("firstScopedFiles");
+  assert.deepEqual(h.calls.at(-1), ["", "opening & title"]);
+});
+
+for (const size of [0, 1024 ** 3 + 1]) {
+  test("invalid upload size is rejected locally: " + size, async () => {
+    const h = await uploadFixture();
+    h.controls.projectFileUploadInput.files[0].size = size;
+    await h.submit();
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.messages.length, 1);
+    assert.equal(h.button.disabled, false);
+  });
+}
+
+test("a 1 GiB upload at the boundary is accepted once", async () => {
+  const h = await uploadFixture();
+  h.controls.projectFileUploadInput.files[0].size = 1024 ** 3;
+  h.pending.resolve({});
+  await h.submit();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[0], "/api/v1/projects/show-a/files");
+});
+
+for (const failure of [{status: 503}, {status: 408}, {status: 409, payload: {effect_may_be_committed: true}}]) {
+  test("an earlier search cannot clear uncertain upload state after HTTP " + failure.status, async () => {
+    const h = await uploadFixture();
+    const upload = h.submit();
+    const listing = Promise.withResolvers();
+    h.context.api = () => listing.promise;
+    const search = h.context.renderScopedProjectFiles("", "next search");
+    h.pending.reject(failure);
+    await upload;
+    listing.resolve(h.payload);
+    await search;
+    assert.equal(h.button.disabled, true);
+    await h.submit();
+    assert.equal(h.calls.length, 1);
+    await h.context.renderScopedProjectFiles();
+    assert.equal(h.button.disabled, false);
+  });
+}
+
+test("read revocation wins over a late upload denial without another automatic listing", async () => {
+  const h = await uploadFixture();
+  const uploading = h.submit();
+  h.context.api = async path => { h.calls.push(path); throw {status: 403}; };
+  await h.context.scFilesUpdateForProject("show-a");
+  h.pending.reject({status: 403});
+  await uploading;
+  assert.equal(h.calls.length, 2);
+  assert.doesNotMatch(h.context.content.innerHTML, /Opening audio|projectFileUploadForm/);
+});
+
+test("a delayed upload does not replace content after leaving and reentering Files", async () => {
+  const h = await uploadFixture();
+  const uploading = h.submit();
+  h.context.state.navigation = {};
+  await h.context.renderScopedProjectFiles("", "different");
+  h.pending.reject({status: 403});
+  await uploading;
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.messages, []);
+  assert.match(h.context.content.innerHTML, /different/);
+  assert.equal(h.button.disabled, false);
+});
+
+test("a rejected listing removes file details and hides the navigation on session expiry", async () => {
+  const {context, nav} = await renderProjectFiles("en");
+  context.api = async () => { throw {status: 401}; };
+  await context.renderScopedProjectFiles();
+  assert.equal(nav.classList.contains("hidden"), true);
+  assert.doesNotMatch(context.content.innerHTML, /Opening audio|retryScopedFiles/);
+});

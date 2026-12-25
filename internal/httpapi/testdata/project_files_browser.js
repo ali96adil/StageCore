@@ -4,6 +4,22 @@
     language.value = locale;
     document.documentElement.lang = locale;
     document.documentElement.dir = locale === "en" ? "ltr" : "rtl";
+    // Exercise the real scoped cursor API on the two-file fixture.
+    const originalFetch = window.fetch;
+    let paged = false;
+    try {
+      window.fetch = (path, options) => originalFetch.call(window,
+        String(path).replace("page_size=100", "page_size=1"), options);
+      await renderScopedProjectFiles("", "");
+      const first = content.querySelector("tbody tr")?.innerText;
+      el("nextScopedFiles")?.click();
+      const advanced = await waitFor(() => el("previousScopedFiles") && content.querySelector("tbody tr")?.innerText !== first);
+      el("previousScopedFiles")?.click();
+      paged = advanced && await waitFor(() => el("nextScopedFiles") &&
+        !el("previousScopedFiles") && content.querySelector("tbody tr")?.innerText === first);
+    } finally {
+      window.fetch = originalFetch;
+    }
     await renderScopedProjectFiles("", "");
     const refresh = el("refreshScopedFiles");
     refresh?.focus();
@@ -22,7 +38,7 @@
     const restoredRefresh = el("refreshScopedFiles");
     restoredRefresh?.focus();
     const result = {
-      status: rows.length === 2 && searchPassed && clearFinished ? "PASS" : "FAIL",
+      status: paged && rows.length === 2 && searchPassed && clearFinished ? "PASS" : "FAIL",
       locale,
       rows: rows.length,
       search_rows: searchRows.length,

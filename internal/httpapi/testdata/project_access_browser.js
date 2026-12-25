@@ -2,8 +2,10 @@
 
 (async () => {
   const requestTrace = [];
+  const grantMethods = [];
   const browserFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
+    if (String(args[0]).includes("/access/users/")) grantMethods.push(args[1]?.method || "GET");
     const response = await browserFetch(...args);
     requestTrace.push(`${args[0]} → ${response.status}`);
     return response;
@@ -137,6 +139,7 @@
     await waitFor(() => document.getElementById("projectAccessCurrent").textContent.includes(
       "Saved OPERATE. PREPARED_NOT_ENFORCED."), "saving the not-enforced Operate grant");
 
+    if (grantMethods.slice(-2).join(",") !== "GET,PUT") throw new Error("Grant saved without a current read");
     const readbackResponse = await fetch(
       `/api/v1/projects/${encodeURIComponent(config.project)}/access/users/${encodeURIComponent(config.operator)}`,
       { cache: "no-store" },
@@ -173,6 +176,36 @@
     );
     if (!revokeResponse.ok) throw new Error(`revoked grant readback returned HTTP ${revokeResponse.status}`);
     const revoked = await revokeResponse.json();
+    if (grantMethods.filter(method => method === "PUT").length !== 2) throw new Error("Prepared writes were repeated");
+    // Delay the independent pre-save read and retire its selection before
+    // the browser receives the result. The revoked grant must stay revoked.
+    const trackedFetch = window.fetch;
+    let resume;
+    const release = new Promise(resolve => { resume = resolve; });
+    let waiting = false;
+    window.fetch = async (...args) => {
+      const response = await trackedFetch(...args);
+      if (String(args[0]).includes("/access/users/") && args[1]?.method === "GET") {
+        waiting = true;
+        await release;
+      }
+      return response;
+    };
+    try {
+      level.value = "VIEW";
+      level.dispatchEvent(new Event("change", {bubbles: true}));
+      save.click();
+      await waitFor(() => waiting, "a fresh read before changing prepared access");
+      project.dispatchEvent(new Event("change", {bubbles: true}));
+      resume();
+      await waitFor(() => !load.disabled, "releasing the retired review");
+      if (!save.disabled || !level.disabled || grantMethods.filter(method => method === "PUT").length !== 2) {
+        throw new Error("An obsolete selection submitted a grant or enabled save");
+      }
+    } finally {
+      resume();
+      window.fetch = trackedFetch;
+    }
     const unsafeCall = requestTrace.some((request) =>
       /\/publish(?:\?|\s|$)|\/runtime\/(?:go|jump|stop)(?:\?|\s|$)|emergency-blackout/i.test(request));
     if (revoked.access_level !== "NONE" || (revoked.permissions || []).length !== 0 ||

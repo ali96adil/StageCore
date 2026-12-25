@@ -77,7 +77,7 @@ async function renderSecurityHarness(api) {
     confirm: () => true,
   };
   await vm.runInNewContext(`${loadFunction}; ${levelsFunction}; ${renderFunction}; renderSecurity()`, context);
-  return {html: content.innerHTML, elements, listeners};
+  return {html: content.innerHTML, elements, listeners, context};
 }
 
 test("optional grant controls load only when qualification preview says not enforced", async () => {
@@ -156,10 +156,10 @@ test("Owner can load and save one prepared access level through the gated form",
     if (path === "/api/v1/projects") return {projects: [{project_id: "show-1", name: "Show One"}]};
     if (path === "/api/v1/security/users") return {users: [{user_id: "operator-1", username: "Operator", role: "OPERATOR", enabled: true}]};
     if (path.endsWith("/access/users/operator-1") && options.method === "PUT") {
-      return {access_level: "EDIT", permissions: ["project.view", "cue.edit"], enforced: false, phase: "PREPARED_NOT_ENFORCED"};
+      return {project_id: "show-1", user_id: "operator-1", access_level: "EDIT", permissions: ["project.view", "cue.edit"], enforced: false, phase: "PREPARED_NOT_ENFORCED"};
     }
     if (path.endsWith("/access/users/operator-1")) {
-      return {access_level: "VIEW", permissions: ["project.view", "media.read"], enforced: false, phase: "PREPARED_NOT_ENFORCED"};
+      return {project_id: "show-1", user_id: "operator-1", access_level: "VIEW", permissions: ["project.view", "media.read"], enforced: false, phase: "PREPARED_NOT_ENFORCED"};
     }
     return basePayload(path);
   };
@@ -198,7 +198,7 @@ test("a Project selection change while access is loading cannot enable a stale g
     ]};
     if (options.method === "PUT") {
       writes++;
-      return {access_level: "EDIT", permissions: ["cue.edit"], enforced: false, phase: "PREPARED_NOT_ENFORCED"};
+      return {project_id: "show-a", user_id: "operator-a", access_level: "EDIT", permissions: ["cue.edit"], enforced: false, phase: "PREPARED_NOT_ENFORCED"};
     }
     if (path.includes("/access/users/")) {
       return new Promise((resolve) => { resolveAccess = resolve; });
@@ -241,7 +241,7 @@ test("a completed save for a prior selection is not shown as current selection s
       return new Promise((resolve) => { resolveSave = resolve; });
     }
     if (path.includes("/access/users/")) {
-      return {access_level: "VIEW", permissions: ["project.view"], enforced: false, phase: "PREPARED_NOT_ENFORCED"};
+      return {project_id: "show-a", user_id: "operator-a", access_level: "VIEW", permissions: ["project.view"], enforced: false, phase: "PREPARED_NOT_ENFORCED"};
     }
     return basePayload(path);
   };
@@ -256,6 +256,7 @@ test("a completed save for a prior selection is not shown as current selection s
   ui.listeners.get("projectAccessLevel:change")();
   const saving = ui.listeners.get("projectAccessGrantForm:submit")({preventDefault() {}});
 
+  await new Promise(resolve => setImmediate(resolve));
   user.value = "operator-b";
   ui.listeners.get("projectAccessUser:change")();
   resolveSave({access_level: "EDIT", permissions: ["cue.edit"], enforced: false, phase: "PREPARED_NOT_ENFORCED"});
@@ -332,4 +333,142 @@ test("A stale Owner request cannot start follow-up project reads in a new sessio
   await vm.runInNewContext(loadFunction + "; securityLoad()", {api, state});
   assert.ok(calls.includes("/api/v1/project-access/cutover-preview"));
   assert.ok(!calls.includes("/api/v1/projects"));
+});
+
+async function grantFixture(role = "OPERATOR") {
+  const initial = {project_id: "p", user_id: "u", access_level: "VIEW", permissions: ["project.view", "media.read"],
+    enforced: false, phase: "PREPARED_NOT_ENFORCED"};
+  const calls = [];
+  const h = {initial, read: () => initial, write: level => ({...initial, access_level: level}), calls};
+  const api = async (path, options = {}) => {
+    if (path.endsWith("/cutover-preview")) return {enforced: false};
+    if (path === "/api/v1/projects") return {projects: [{project_id: "p", name: "Show"}, {project_id: "other", name: "B"}]};
+    if (path.endsWith("/security/users")) return {users: [{user_id: "u", username: "test", role, enabled: true}]};
+    if (!path.includes("/access/users/")) return basePayload(path);
+    calls.push(options.method || "GET");
+    return options.method === "PUT" ? h.write(options.json.access_level) : h.read();
+  };
+  const ui = await renderSecurityHarness(api);
+  ui.context.errorMessage = error => error.message;
+  const element = id => ui.elements.get(id);
+  element("projectAccessProject").value = "p";
+  element("projectAccessUser").value = "u";
+  const level = element("projectAccessLevel");
+  return Object.assign(h, {ui, level, save: element("saveProjectAccess"), status: element("projectAccessCurrent"),
+    load: () => ui.listeners.get("loadProjectAccess:click")(),
+    submit: () => ui.listeners.get("projectAccessGrantForm:submit")({preventDefault() {}}),
+    change: id => { element("projectAccessProject").value = id; ui.listeners.get("projectAccessProject:change")(); },
+    edit: (value = "EDIT") => { level.value = value; ui.listeners.get("projectAccessLevel:change")(); }});
+}
+
+for (const patch of [{user_id: "other"}, {project_id: "other"}, {phase: "ACTIVE"}, {enforced: true},
+  {access_level: "UNKNOWN"}, {permissions: "bad"}]) {
+  test("malformed or unrelated access data cannot arm Save: " + JSON.stringify(patch), async () => {
+    const h = await grantFixture();
+    h.read = () => ({...h.initial, ...patch});
+    await h.load();
+    h.edit();
+    await h.submit();
+    assert.deepEqual(h.calls, ["GET"]);
+    assert.equal(h.save.disabled, true);
+  });
+}
+
+test("changing the selection away and back cannot resurrect a pending grant read", async () => {
+  const h = await grantFixture();
+  const pending = Promise.withResolvers();
+  h.read = () => pending.promise;
+  const read = h.load();
+  h.change("other");
+  h.change("p");
+  h.read = () => ({...h.initial, access_level: "OPERATE"});
+  await h.load();
+  pending.resolve(h.initial);
+  await read;
+  assert.equal(h.level.value, "OPERATE");
+});
+
+test("a newer grant on the Hub must be reviewed before overwriting it", async () => {
+  const h = await grantFixture();
+  await h.load();
+  h.edit();
+  h.read = () => ({...h.initial, permissions: ["project.view"]});
+  await h.submit();
+  await h.submit();
+  assert.deepEqual(h.calls, ["GET", "GET"]);
+  assert.match(h.status.textContent, /changed/);
+  assert.equal(h.level.disabled, true);
+});
+
+test("permission ordering alone is not a conflict", async () => {
+  const h = await grantFixture();
+  await h.load();
+  h.edit();
+  h.read = () => ({...h.initial, permissions: [...h.initial.permissions].reverse()});
+  await h.submit();
+  assert.deepEqual(h.calls, ["GET", "GET", "PUT"]);
+  assert.match(h.status.textContent, /Saved EDIT/);
+});
+
+test("duplicate submissions during review and write produce one PUT", async () => {
+  const h = await grantFixture();
+  await h.load();
+  h.edit();
+  const pending = Promise.withResolvers();
+  h.write = () => pending.promise;
+  const first = h.submit();
+  await h.submit();
+  await new Promise(resolve => setImmediate(resolve));
+  await h.load();
+  await h.submit();
+  pending.resolve({...h.initial, access_level: "EDIT"});
+  await first;
+  assert.deepEqual(h.calls, ["GET", "GET", "PUT"]);
+});
+
+for (const change of ["navigation", "csrf", "user"]) {
+  test("an obsolete access review cannot submit after a change of " + change, async () => {
+    const h = await grantFixture();
+    await h.load();
+    h.edit();
+    const pending = Promise.withResolvers();
+    h.read = () => pending.promise;
+    const submitting = h.submit();
+    h.ui.context.state[change] = {};
+    pending.resolve(h.initial);
+    await submitting;
+    assert.deepEqual(h.calls, ["GET", "GET"]);
+  });
+}
+
+test("an uncertain write blocks replay until an explicit reload", async () => {
+  const h = await grantFixture();
+  await h.load();
+  h.edit();
+  h.write = () => { throw {status: 503, payload: {effect_may_be_committed: true}}; };
+  await h.submit();
+  await h.submit();
+  assert.deepEqual(h.calls, ["GET", "GET", "PUT"]);
+  assert.match(h.status.textContent, /may have been saved/);
+  assert.equal(h.save.disabled, true);
+  await h.load();
+  assert.equal(h.level.value, "VIEW");
+});
+
+test("unexpected readback cannot report the requested grant as saved", async () => {
+  const h = await grantFixture();
+  await h.load();
+  h.edit();
+  h.write = () => h.initial;
+  await h.submit();
+  assert.match(h.status.textContent, /differs/);
+  assert.equal(h.save.disabled, true);
+});
+
+test("Viewer levels are verified again at submit", async () => {
+  const h = await grantFixture("VIEWER");
+  await h.load();
+  h.edit("MANAGE");
+  await h.submit();
+  assert.deepEqual(h.calls, ["GET"]);
 });

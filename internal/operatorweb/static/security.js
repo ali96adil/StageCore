@@ -23,8 +23,9 @@ function securityResultKind(result) {
 }
 
 async function securityLoad() {
-  const {user, csrf, page} = state;
-  const current = () => state.user === user && state.csrf === csrf && state.page === page;
+  const {user, csrf, page, navigation, securityGeneration} = state;
+  const current = () => state.user === user && state.csrf === csrf && state.page === page &&
+    state.navigation === navigation && state.securityGeneration === securityGeneration;
   const [secrets, users, permissions, audit, pairing, companions] = await Promise.all([
     api("/api/v1/security/secrets"),
     api("/api/v1/security/users"),
@@ -71,10 +72,7 @@ function securityProjectAccessLevelOptions(role, enabled, currentLevel = "") {
     NONE: "No Project access",
     CUSTOM: "Custom fine-grained permissions",
   };
-  const scopedOperator = role === "OPERATOR" || role === "TECHNICIAN";
-  const allowed = !enabled || (!scopedOperator && role !== "VIEWER") ? ["NONE"]
-    : role === "VIEWER" ? ["VIEW", "NONE"]
-      : ["VIEW", "EDIT", "OPERATE", "MANAGE", "NONE"];
+  const allowed = securityAllowedLevels(role, enabled);
   const knownCurrent = Object.prototype.hasOwnProperty.call(labels, currentLevel) ? currentLevel : "";
   const currentUnavailable = knownCurrent && !allowed.includes(knownCurrent);
   const placeholder = currentUnavailable
@@ -83,6 +81,13 @@ function securityProjectAccessLevelOptions(role, enabled, currentLevel = "") {
   return placeholder + allowed.map((level) =>
     `<option value="${level}" ${level === knownCurrent ? "selected" : ""}>${labels[level]}</option>`
   ).join("");
+}
+
+function securityAllowedLevels(role, enabled) {
+  const scopedOperator = role === "OPERATOR" || role === "TECHNICIAN";
+  return !enabled || (!scopedOperator && role !== "VIEWER") ? ["NONE"]
+    : role === "VIEWER" ? ["VIEW", "NONE"]
+      : ["VIEW", "EDIT", "OPERATE", "MANAGE", "NONE"];
 }
 
 function securityProjectAccessLevelDescription(level) {
@@ -99,10 +104,10 @@ function securityProjectAccessLevelDescription(level) {
 
 async function renderSecurity() {
   if (state.page !== "security") return;
-  const {user, csrf} = state;
+  const {user, csrf, navigation} = state;
   const generation = state.securityGeneration = (state.securityGeneration || 0) + 1;
   const sameSession = () => state.user === user && state.csrf === csrf && state.user?.role === "OWNER";
-  const current = () => sameSession() && state.page === "security" && generation === state.securityGeneration;
+  const current = () => sameSession() && state.navigation === navigation && state.page === "security" && generation === state.securityGeneration;
   if (state.user?.role !== "OWNER") {
     content.innerHTML = `<div class="empty">OWNER authorization is required for Security administration.</div>`;
     return;
@@ -111,7 +116,10 @@ async function renderSecurity() {
   try {
     model = await securityLoad();
   } catch (error) {
-    if (current()) throw error;
+    if (current()) {
+      content.innerHTML = "";
+      throw error;
+    }
     return;
   }
   if (!current() || !model) return;
@@ -272,17 +280,26 @@ async function renderSecurity() {
       </div>
     </article>`;
 
-  el("refreshSecurity").addEventListener("click", () => renderSecurity().catch(securityError));
-  el("renewSession").addEventListener("click", async () => {
+  el("refreshSecurity").addEventListener("click", () => current() && renderSecurity().catch(securityError));
+  el("renewSession").addEventListener("click", async event => {
+    if (!current() || event.currentTarget.disabled) return;
+    const button = event.currentTarget;
+    button.disabled = true;
     try {
       const renewed = await api("/api/v1/auth/renew", { method: "POST" });
       if (!sameSession()) return;
       state.csrf = renewed.csrf_token;
       sessionStorage.setItem("stagecore_csrf", state.csrf);
       state.user = renewed.user;
-      if (state.page === "security") await renderSecurity();
+      if (state.page !== "security" || state.navigation !== navigation) return;
+      await renderSecurity();
       setMessage(globalMessage, "Local session renewed; the previous session credential is revoked.", "good");
-    } catch (error) { securityError(error); }
+    } catch (error) {
+      if (current()) {
+        button.disabled = false;
+        securityError(error);
+      }
+    }
   });
   const projectAccessForm = el("projectAccessGrantForm");
   if (projectAccessForm) {
@@ -293,153 +310,192 @@ async function renderSecurity() {
     const saveButton = el("saveProjectAccess");
     const levelDescription = el("projectAccessLevelDescription");
     const currentStatus = el("projectAccessCurrent");
-    let loadedTarget = "";
-    const targetKey = () => `${projectSelect.value}/${userSelect.value}`;
-    const canSaveLoadedLevel = () => {
-      const selectedUser = projectAccessUsers.find((user) => user.user_id === userSelect.value);
-      return current() && loadedTarget === targetKey() && !!levelSelect.value && levelSelect.value !== "CUSTOM" &&
-        (!!selectedUser?.enabled || levelSelect.value === "NONE");
+    let version = 0;
+    let loaded = null;
+    let saving = false;
+    const selectedUser = () => projectAccessUsers.find(item => item.user_id === userSelect.value);
+    const matches = request => current() && request.version === version &&
+      request.project === projectSelect.value && request.account === userSelect.value;
+    const allowed = level => {
+      const account = selectedUser();
+      return account && securityAllowedLevels(account.role, account.enabled).includes(level);
     };
-    const resetLoadedAccess = () => {
-      loadedTarget = "";
-      levelSelect.disabled = true;
+    const canSave = () => !!loaded && !saving && matches(loaded) && allowed(levelSelect.value);
+    const fingerprint = (result, request) => {
+      if (result.project_id !== request.project || result.user_id !== request.account ||
+          result.enforced !== false || result.phase !== "PREPARED_NOT_ENFORCED" ||
+          !["NONE", "VIEW", "EDIT", "OPERATE", "MANAGE", "CUSTOM"].includes(result.access_level) ||
+          (result.permissions != null && (!Array.isArray(result.permissions) ||
+            result.permissions.some(permission => typeof permission !== "string")))) {
+        throw new Error("Unexpected access response. Reload the selected Project and account.");
+      }
+      return JSON.stringify([result.access_level, [...(result.permissions || [])].sort()]);
+    };
+    const reset = message => {
+      ++version;
+      loaded = null;
+      levelSelect.disabled = saveButton.disabled = true;
       levelSelect.innerHTML = `<option value="" selected disabled>Load current access first</option>`;
-      saveButton.disabled = true;
       levelDescription.textContent = securityProjectAccessLevelDescription("");
-      currentStatus.textContent = "Select a Project and account, then load current access.";
+      currentStatus.textContent = message;
+      loadButton.disabled = saving;
     };
-    projectSelect.addEventListener("change", resetLoadedAccess);
-    userSelect.addEventListener("change", resetLoadedAccess);
+    const changed = () => reset("Selection changed. Load access again.");
+    projectSelect.addEventListener("change", changed);
+    userSelect.addEventListener("change", changed);
     levelSelect.addEventListener("change", () => {
+      if (!current() || saving) return;
       levelDescription.textContent = securityProjectAccessLevelDescription(levelSelect.value);
-      saveButton.disabled = !canSaveLoadedLevel();
+      saveButton.disabled = !canSave();
     });
     loadButton.addEventListener("click", async () => {
-      if (!current()) return;
-      const projectID = projectSelect.value;
-      const userID = userSelect.value;
-      const requestedTarget = targetKey();
-      if (!projectID || !userID) {
-        currentStatus.textContent = "Choose both a Project and account first.";
+      if (!current() || loadButton.disabled || saving) return;
+      const project = projectSelect.value;
+      const account = userSelect.value;
+      const user = selectedUser();
+      if (!user || !model.projectAccess.projects.some(item => item.project_id === project)) {
+        reset("Choose both a Project and account first.");
         return;
       }
-      const returnFocusToLevel = loadButton.ownerDocument?.activeElement === loadButton;
+      const focus = loadButton.ownerDocument?.activeElement === loadButton;
+      reset("Loading current access…");
+      const request = {project, account, version,
+        path: `/api/v1/projects/${encodeURIComponent(project)}/access/users/${encodeURIComponent(account)}`};
       loadButton.disabled = true;
-      saveButton.disabled = true;
       try {
-        const access = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/access/users/${encodeURIComponent(userID)}`);
-        if (!current()) return;
-        if (access.enforced !== false || access.phase !== "PREPARED_NOT_ENFORCED") {
-          throw new Error("The Project grant API did not confirm its not-enforced qualification state.");
-        }
-        if (targetKey() !== requestedTarget) {
-          resetLoadedAccess();
-          currentStatus.textContent = "Selection changed while loading. Load access again.";
-          return;
-        }
-        const user = projectAccessUsers.find((candidate) => candidate.user_id === userID);
-        levelSelect.innerHTML = securityProjectAccessLevelOptions(user?.role || "VIEWER", !!user?.enabled, access.access_level || "CUSTOM");
+        const access = await api(request.path);
+        if (!matches(request)) return;
+        request.baseline = fingerprint(access, request);
+        levelSelect.innerHTML = securityProjectAccessLevelOptions(user.role, user.enabled, access.access_level);
         levelSelect.disabled = false;
-        loadedTarget = requestedTarget;
+        loaded = request;
         levelDescription.textContent = securityProjectAccessLevelDescription(levelSelect.value);
-        currentStatus.textContent = `Current: ${access.access_level || "CUSTOM"}. Fine-grained permissions: ${(access.permissions || []).join(", ") || "none"}. Stored grants are not enforced.`;
-        saveButton.disabled = !canSaveLoadedLevel();
+        currentStatus.textContent = `Current: ${access.access_level}. Fine-grained permissions: ${(access.permissions || []).join(", ") || "none"}. Stored grants are not enforced.`;
+        saveButton.disabled = !canSave();
+        if (focus) levelSelect.focus();
       } catch (error) {
-        resetLoadedAccess();
-        currentStatus.textContent = errorMessage(error);
+        if (matches(request)) reset(errorMessage(error));
       } finally {
-        loadButton.disabled = false;
-        if (returnFocusToLevel && loadedTarget === requestedTarget && !levelSelect.disabled) {
-          levelSelect.focus();
-        }
+        if (matches(request)) loadButton.disabled = false;
       }
     });
-    projectAccessForm.addEventListener("submit", async (event) => {
+    projectAccessForm.addEventListener("submit", async event => {
       event.preventDefault();
-      if (!canSaveLoadedLevel()) return;
-      const projectID = projectSelect.value;
-      const userID = userSelect.value;
+      if (!canSave()) return;
+      const request = loaded;
       const level = levelSelect.value;
-      if (!confirm(`Store ${level} access for this account? These grants remain PREPARED_NOT_ENFORCED and do not restrict this Hub.`)) return;
-      const returnFocusToSave = saveButton.ownerDocument?.activeElement === saveButton;
-      saveButton.disabled = true;
+      const projectName = model.projectAccess.projects.find(item => item.project_id === request.project).name;
+      if (!confirm(`Store ${level} access for this account? ${projectName} / ${selectedUser().username}. These grants remain PREPARED_NOT_ENFORCED and do not restrict this Hub.`)) return;
+      if (!canSave() || request !== loaded || levelSelect.value !== level) return;
+      const focus = saveButton.ownerDocument?.activeElement === saveButton;
+      saving = loadButton.disabled = saveButton.disabled = levelSelect.disabled = true;
+      let submitted = false;
       try {
-        const result = await api(`/api/v1/projects/${encodeURIComponent(projectID)}/access/users/${encodeURIComponent(userID)}`, {
-          method: "PUT", json: { access_level: level },
-        });
-        if (!current()) return;
-        if (result.enforced !== false || result.phase !== "PREPARED_NOT_ENFORCED") {
-          throw new Error("The Project grant API did not confirm its not-enforced qualification state.");
-        }
-        if (targetKey() !== `${projectID}/${userID}`) {
-          const projectName = model.projectAccess.projects.find((project) => project.project_id === projectID)?.name || projectID;
-          const username = projectAccessUsers.find((user) => user.user_id === userID)?.username || userID;
-          currentStatus.textContent = `Saved ${result.access_level} for ${projectName} / ${username}. Selection changed; load access for the current account before editing.`;
+        // Best-effort conflict detection. The Hub remains responsible for
+        // authorization and session locking inside the write transaction.
+        const latest = await api(request.path);
+        if (!matches(request)) return;
+        if (fingerprint(latest, request) !== request.baseline || levelSelect.value !== level || !allowed(level)) {
+          reset("Access changed. Reload and review before saving.");
           return;
         }
-        currentStatus.textContent = `Saved ${result.access_level}. PREPARED_NOT_ENFORCED. Fine-grained permissions: ${(result.permissions || []).join(", ") || "none"}.`;
+        submitted = true;
+        const result = await api(request.path, {
+          method: "PUT", json: { access_level: level },
+        });
+        if (!matches(request)) return;
+        const stored = fingerprint(result, request);
+        if (result.access_level !== level) {
+          reset("Stored access differs from the request. Reload and review.");
+          return;
+        }
+        request.baseline = stored;
+        levelSelect.value = level;
+        currentStatus.textContent = `Saved ${level}. PREPARED_NOT_ENFORCED. Fine-grained permissions: ${(result.permissions || []).join(", ") || "none"}.`;
       } catch (error) {
-        if (!current()) return;
-        currentStatus.textContent = errorMessage(error);
-        securityError(error);
+        if (!matches(request)) return;
+        const uncertain = submitted && (!error.status || error.status >= 500 ||
+          error.payload?.effect_may_have_been_committed || error.payload?.effect_may_be_committed);
+        reset(uncertain ? "Access may have been saved. Reload current access before trying again." : errorMessage(error));
       } finally {
-        saveButton.disabled = !canSaveLoadedLevel();
-        if (returnFocusToSave && !saveButton.disabled) saveButton.focus();
+        saving = false;
+        if (current()) loadButton.disabled = false;
+        if (matches(request)) {
+          levelSelect.disabled = false;
+          saveButton.disabled = !canSave();
+          if (focus && !saveButton.disabled) saveButton.focus();
+        }
       }
     });
   }
-  el("createSecretForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
+  // A response may only refresh the view that started the operation.
+  // Keep emergency controls independent from unrelated pending edits.
+  const submitChange = async (control, path, options, onSuccess) => {
+    if (!current() || control.disabled) return;
+    control.disabled = true;
     try {
-      await api("/api/v1/security/secrets", { method: "POST", json: { logical_name: el("newSecretName").value.trim(), value: el("newSecretValue").value } });
-      el("newSecretValue").value = "";
-      await renderSecurity();
-    } catch (error) { securityError(error); }
+      await api(path, options);
+      if (!current()) return;
+      onSuccess?.();
+    } catch (error) {
+      if (!current()) return;
+      securityError(error);
+      control.disabled = false;
+      if (!control.matches?.(".user-role, .user-enabled, .permission-toggle")) return;
+      // For switches, reconcile with the saved value instead of guessing
+      // whether an interrupted request was committed.
+    }
+    await renderSecurity().catch(securityError);
+  };
+  el("createSecretForm").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!current()) return;
+    const input = el("newSecretValue");
+    return submitChange(event.currentTarget.querySelector("button"), "/api/v1/security/secrets", {
+      method: "POST", json: { logical_name: el("newSecretName").value.trim(), value: input.value },
+    }, () => { input.value = ""; });
   });
-  content.querySelectorAll(".rotate-secret").forEach((button) => button.addEventListener("click", async () => {
+  content.querySelectorAll(".rotate-secret").forEach(button => button.addEventListener("click", () => {
+    if (!current() || button.disabled) return;
     const name = button.closest(".secret-row").dataset.name;
     const value = prompt(`New value for secret:${name}`);
-    if (!value) return;
-    try { await api(`/api/v1/security/secrets/${encodeURIComponent(name)}`, { method: "PUT", json: { value } }); await renderSecurity(); }
-    catch (error) { securityError(error); }
+    if (value) return submitChange(button, `/api/v1/security/secrets/${encodeURIComponent(name)}`, { method: "PUT", json: { value } });
   }));
-  content.querySelectorAll(".delete-secret").forEach((button) => button.addEventListener("click", async () => {
+  content.querySelectorAll(".delete-secret").forEach(button => button.addEventListener("click", () => {
+    if (!current() || button.disabled) return;
     const name = button.closest(".secret-row").dataset.name;
     if (!confirm(`Delete secret:${name}? Published configuration will keep the reference and Preflight will BLOCK until it is restored.`)) return;
-    try { await api(`/api/v1/security/secrets/${encodeURIComponent(name)}`, { method: "DELETE" }); await renderSecurity(); }
-    catch (error) { securityError(error); }
+    return submitChange(button, `/api/v1/security/secrets/${encodeURIComponent(name)}`, { method: "DELETE" });
   }));
-  content.querySelectorAll(".permission-toggle").forEach((toggle) => toggle.addEventListener("change", async () => {
+  content.querySelectorAll(".permission-toggle").forEach(toggle => toggle.addEventListener("change", () => {
     const row = toggle.closest(".permission-row");
-    try { await api(`/api/v1/security/plugins/${encodeURIComponent(row.dataset.plugin)}/permissions/${encodeURIComponent(row.dataset.permission)}`, { method: "PUT", json: { granted: toggle.checked } }); await renderSecurity(); }
-    catch (error) { toggle.checked = !toggle.checked; securityError(error); }
+    return submitChange(toggle, `/api/v1/security/plugins/${encodeURIComponent(row.dataset.plugin)}/permissions/${encodeURIComponent(row.dataset.permission)}`, { method: "PUT", json: { granted: toggle.checked } });
   }));
-  el("createUserForm").addEventListener("submit", async (event) => {
+  el("createUserForm").addEventListener("submit", event => {
     event.preventDefault();
-    try {
-      await api("/api/v1/security/users", { method: "POST", json: { username: el("newUsername").value.trim(), password: el("newUserPassword").value, role: el("newUserRole").value } });
-      el("newUserPassword").value = "";
-      await renderSecurity();
-    } catch (error) { securityError(error); }
+    if (!current()) return;
+    const input = el("newUserPassword");
+    return submitChange(event.currentTarget.querySelector("button"), "/api/v1/security/users", {
+      method: "POST", json: { username: el("newUsername").value.trim(), password: input.value, role: el("newUserRole").value },
+    }, () => { input.value = ""; });
   });
-  content.querySelectorAll(".user-role").forEach((select) => select.addEventListener("change", async () => {
+  content.querySelectorAll(".user-role").forEach(select => select.addEventListener("change", () => {
     const userID = select.closest(".user-row").dataset.userId;
-    try { await api(`/api/v1/security/users/${encodeURIComponent(userID)}/role`, { method: "PUT", json: { role: select.value } }); await renderSecurity(); }
-    catch (error) { securityError(error); }
+    return submitChange(select, `/api/v1/security/users/${encodeURIComponent(userID)}/role`, { method: "PUT", json: { role: select.value } });
   }));
-  content.querySelectorAll(".user-enabled").forEach((toggle) => toggle.addEventListener("change", async () => {
+  content.querySelectorAll(".user-enabled").forEach(toggle => toggle.addEventListener("change", () => {
     const userID = toggle.closest(".user-row").dataset.userId;
-    try { await api(`/api/v1/security/users/${encodeURIComponent(userID)}/enabled`, { method: "PUT", json: { enabled: toggle.checked } }); await renderSecurity(); }
-    catch (error) { securityError(error); }
+    return submitChange(toggle, `/api/v1/security/users/${encodeURIComponent(userID)}/enabled`, { method: "PUT", json: { enabled: toggle.checked } });
   }));
-  content.querySelectorAll(".revoke-user-sessions").forEach((button) => button.addEventListener("click", async () => {
+  content.querySelectorAll(".revoke-user-sessions").forEach(button => button.addEventListener("click", () => {
+    if (!current() || button.disabled) return;
     const row = button.closest(".user-row");
     const reason = prompt("Emergency revocation reason");
     if (!reason || !confirm("Revoke all active sessions for this user now? This remains available during SHOW.")) return;
-    try { await api(`/api/v1/security/users/${encodeURIComponent(row.dataset.userId)}/revoke-sessions`, { method: "POST", json: { reason, confirm: "REVOKE" } }); await renderSecurity(); }
-    catch (error) { securityError(error); }
+    return submitChange(button, `/api/v1/security/users/${encodeURIComponent(row.dataset.userId)}/revoke-sessions`, { method: "POST", json: { reason, confirm: "REVOKE" } });
   }));
-  content.querySelectorAll(".approve-pairing-request").forEach((button) => button.addEventListener("click", async () => {
+  content.querySelectorAll(".approve-pairing-request").forEach(button => button.addEventListener("click", () => {
+    if (!current() || button.disabled) return;
     const row = button.closest(".pairing-request-row");
     const requestID = row?.dataset.pairingRequest || "";
     const code = row?.querySelector(".pairing-code")?.value.trim() || "";
@@ -447,22 +503,15 @@ async function renderSecurity() {
       setMessage(globalMessage, "Enter the pairing code shown on the physical device.", "warn");
       return;
     }
-    button.disabled = true;
-    try {
-      await api("/api/v1/security/companions/pairing/approve", { method: "POST", json: { request_id: requestID, pairing_code: code } });
-      await renderSecurity();
-    } catch (error) {
-      button.disabled = false;
-      securityError(error);
-    }
+    return submitChange(button, "/api/v1/security/companions/pairing/approve", { method: "POST", json: { request_id: requestID, pairing_code: code } });
   }));
-  el("companionRevokeForm").addEventListener("submit", async (event) => {
+  el("companionRevokeForm").addEventListener("submit", event => {
     event.preventDefault();
+    if (!current()) return;
     const companionID = el("revokeCompanionID").value.trim();
     const reason = el("revokeCompanionReason").value.trim();
     if (!companionID || !reason || !confirm("Emergency revoke this Companion identity? Affected Machine Roles will lose READY state.")) return;
-    try { await api(`/api/v1/security/companions/${encodeURIComponent(companionID)}/revoke`, { method: "POST", json: { reason, confirm: "REVOKE" } }); await renderSecurity(); }
-    catch (error) { securityError(error); }
+    return submitChange(event.currentTarget.querySelector("button"), `/api/v1/security/companions/${encodeURIComponent(companionID)}/revoke`, { method: "POST", json: { reason, confirm: "REVOKE" } });
   });
 }
 
