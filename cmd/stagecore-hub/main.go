@@ -18,7 +18,6 @@ import (
 	tabletcontrollerbundle "github.com/ali96adil/StageCore/extensions/stagecore.tablet-controller"
 	"github.com/ali96adil/StageCore/internal/app"
 	"github.com/ali96adil/StageCore/internal/clock"
-	"github.com/ali96adil/StageCore/internal/companionchannel"
 	"github.com/ali96adil/StageCore/internal/config"
 	"github.com/ali96adil/StageCore/internal/devicepreflight"
 	"github.com/ali96adil/StageCore/internal/deviceprofile"
@@ -26,7 +25,9 @@ import (
 	"github.com/ali96adil/StageCore/internal/extension"
 	"github.com/ali96adil/StageCore/internal/httpapi"
 	"github.com/ali96adil/StageCore/internal/livereconcile"
+	"github.com/ali96adil/StageCore/internal/offlineclock"
 	"github.com/ali96adil/StageCore/internal/preflight"
+	"github.com/ali96adil/StageCore/internal/projectaccess"
 	"github.com/ali96adil/StageCore/internal/publish"
 	"github.com/ali96adil/StageCore/internal/runtimecontrol"
 	"github.com/ali96adil/StageCore/internal/securitypreflight"
@@ -37,6 +38,8 @@ import (
 	"github.com/ali96adil/StageCore/internal/simulationcontrol"
 	"github.com/ali96adil/StageCore/internal/simulationinput"
 	"github.com/ali96adil/StageCore/internal/simulationreport"
+	"github.com/ali96adil/StageCore/internal/simulator"
+	"github.com/ali96adil/StageCore/internal/stageaudio"
 	"github.com/ali96adil/StageCore/internal/storagehealth"
 	"github.com/ali96adil/StageCore/internal/timecode"
 	"github.com/ali96adil/StageCore/internal/timingintelligence"
@@ -57,6 +60,11 @@ func main() {
 		logger.Error("configuration failed", "error", err)
 		os.Exit(2)
 	}
+	aclMode, modeErr := parseProjectACLMode(os.Getenv("STAGECORE_PROJECT_ACL_MODE"))
+	if modeErr != nil {
+		logger.Error("Project ACL mode configuration rejected", "error", modeErr)
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -66,6 +74,12 @@ func main() {
 		logger.Error("hub startup failed", "error", err)
 		os.Exit(1)
 	}
+	if path := strings.TrimSpace(os.Getenv("STAGECORE_SIGNED_ACK_CONFIG")); path != "" {
+		if err := application.CompanionRuntime.LoadSignedACKConfig(path); err != nil {
+			logger.Error("invalid signed application ACK configuration", "error", err)
+			os.Exit(1)
+		}
+	}
 	defer application.Close()
 
 	userAuth, err := userauth.New(application.DB.DB)
@@ -74,13 +88,16 @@ func main() {
 		os.Exit(1)
 	}
 	publisher := publish.New(application.Store, application.Capabilities)
-	basePreflight := preflight.New(
-		application.Store,
-		application.Capabilities,
-		application.StorageHealth,
+	preflightOptions := []preflight.Option{
 		preflight.WithConnectionCheck(application.CompanionRuntime.IsConnected),
 		preflight.WithEnvironmentInspection(application.CompanionRuntime.Inspect),
-	)
+	}
+	if os.Getenv("STAGECORE_OFFLINE_RTC_READINESS") == "1" {
+		preflightOptions = append(preflightOptions, preflight.WithOfflineRTC(func() (offlineclock.RTC, error) {
+			return offlineclock.ReadRTC("/sys/class/rtc/rtc0")
+		}))
+	}
+	basePreflight := preflight.New(application.Store, application.Capabilities, application.StorageHealth, preflightOptions...)
 	securityPreflight := securitypreflight.New(
 		basePreflight,
 		application.Store,
@@ -95,17 +112,52 @@ func main() {
 	)
 	timecodeRuntime := timecode.NewRuntimeService(application.Store, application.CueEngine)
 	preflightService := timecode.NewPreflightService(devicePreflight, timecodeRuntime)
+	// Audio is disabled unless an administrator explicitly configures an
+	// already running trusted same-host StageAudio Unix socket. No spawn,
+	// package installation, or automatic playback occurs at Hub boot.
+	var audioClient httpapi.StageAudioLocal
+	if socket := strings.TrimSpace(os.Getenv("STAGECORE_AUDIO_SOCKET")); socket != "" {
+		local, clientErr := stageaudio.NewLocalClient(socket)
+		if clientErr != nil {
+			logger.Warn("StageAudio disabled: invalid local socket configuration", "error", clientErr)
+		} else {
+			audioClient = local
+		}
+	}
+
+	var audioFence *stageaudio.ShowFence
+	var acquireShowAudioFence func(context.Context) (func(), error)
+	if audioClient != nil {
+		audioFence = stageaudio.NewShowFence()
+		acquireShowAudioFence = func(ctx context.Context) (func(), error) {
+			return audioFence.AcquireShow(ctx, audioClient.Call)
+		}
+	}
+	usbManual, err := configuredUSBManual()
+	if err != nil {
+		logger.Error("manual USB-DMX configuration rejected", "error", err)
+		os.Exit(1)
+	}
 	runtimeControl := runtimecontrol.New(
 		application.Store,
 		application.Capabilities,
+		runtimecontrol.WithSimulationExecutor(simulator.NewSessionExecutorWithDigitalTwin(
+			application.Store, application.Capabilities, application.DigitalTwin,
+		)),
 		runtimecontrol.WithSessionStartGate(sessionsafety.NewStageDeviceSnapshotGate(
 			application.Store,
 			application.DeviceExperience,
 			application.DeviceRuntime,
 		)),
 		runtimecontrol.WithShowGate(preflightService.ShowGate),
+		runtimecontrol.WithShowAdmissionFence(acquireShowAudioFence),
+		runtimecontrol.WithManualOutputFence(usbManual.AcquireRuntime, usbManual.SetBlackout),
 		runtimecontrol.WithSessionStopSafety(sessionsafety.NewLightingBlackout(
 			application.Store,
+			application.DeviceExperience,
+			application.DeviceRuntime,
+		)),
+		runtimecontrol.WithRehearsalTabletStop(sessionsafety.NewRehearsalTabletStop(
 			application.DeviceExperience,
 			application.DeviceRuntime,
 		)),
@@ -116,37 +168,10 @@ func main() {
 			application.Capabilities,
 		)),
 	)
-	application.CompanionRuntime.SetControlSurfaceHandler(func(ctx context.Context, request companionchannel.ControlSurfaceRequest) {
-		if request.Action != "GO" {
-			return
-		}
-		assignment, err := application.Store.GetActiveRoleAssignmentForCompanion(ctx, request.CompanionID)
-		if err != nil || assignment.State != domain.RoleReady {
-			return
-		}
-		role, err := application.Store.GetMachineRole(ctx, assignment.MachineRoleID)
-		if err != nil || role.RequiredRuntimeSnapshotID == nil || strings.TrimSpace(*role.RequiredRuntimeSnapshotID) == "" {
-			return
-		}
-		companionState, err := application.Store.GetCompanion(ctx, request.CompanionID)
-		if err != nil || companionState.Readiness != domain.CompanionReadinessReady ||
-			companionState.AppliedRuntimeSnapshotID == nil ||
-			strings.TrimSpace(*companionState.AppliedRuntimeSnapshotID) != strings.TrimSpace(*role.RequiredRuntimeSnapshotID) ||
-			companionState.ConfigHash != role.RequiredConfigHash {
-			return
-		}
-		session, err := application.Store.ActiveSessionForProject(ctx, role.ProjectID)
-		if err != nil || session == nil || session.RuntimeSnapshotID != strings.TrimSpace(*role.RequiredRuntimeSnapshotID) {
-			return
-		}
-		_ = runtimeControl.Go(ctx, runtimecontrol.CueRequest{
-			SessionID: session.ID,
-			Issuer:    "companion.local_osc:" + request.CompanionID,
-			RequestID: request.EventID,
-		})
-	})
+	application.CompanionRuntime.SetControlSurfaceHandler(companionControlSurfaceHandler(aclMode, application.Store,
+		func(ctx context.Context, request runtimecontrol.CueRequest) { _ = runtimeControl.Go(ctx, request) }))
 
-	simulation := simulationcontrol.New(application.Store, application.CueEngine, application.DigitalTwin)
+	simulation := simulationcontrol.New(application.Store, application.CueEngine, application.DigitalTwin, runtimeControl)
 	if simulation == nil {
 		logger.Error("simulation control startup failed")
 		os.Exit(1)
@@ -283,8 +308,35 @@ func main() {
 		logger.Warn("one or more enabled extensions failed runtime reconciliation", "error", err)
 	}
 
-	api := httpapi.New(
+	audioProjectID := strings.TrimSpace(os.Getenv("STAGECORE_AUDIO_PROJECT_ID"))
+	cameraProjectID, cameraRelayAddress, cameraRelayTokenFile := os.Getenv("STAGECORE_CAMERA_VIEW_PROJECT_ID"), os.Getenv("STAGECORE_CAMERA_VIEW_RELAY"), os.Getenv("STAGECORE_CAMERA_VIEW_TOKEN_FILE")
+	var projectAccess *projectaccess.Service
+	if aclMode == projectACLModeQualification || audioProjectID != "" || cameraProjectID != "" || cameraRelayAddress != "" || cameraRelayTokenFile != "" {
+		projectAccess, err = projectaccess.New(application.DB.DB)
+		if err != nil {
+			logger.Error("Project access service unavailable", "error", err)
+			os.Exit(1)
+		}
+	}
+	var audioScope *httpapi.StageAudioProjectScope
+	if audioProjectID != "" {
+		audioScope = &httpapi.StageAudioProjectScope{ProjectID: audioProjectID, Access: projectAccess, Vault: application.Vault}
+	}
+	var cameraViewer *httpapi.ProjectCameraViewer
+	var cameraAccess *projectaccess.Service
+	if cameraProjectID != "" || cameraRelayAddress != "" || cameraRelayTokenFile != "" {
+		cameraViewer, err = httpapi.NewProjectCameraViewer(cameraProjectID, cameraRelayAddress, cameraRelayTokenFile)
+		if err != nil {
+			logger.Error("project camera viewer configuration rejected", "error", err)
+			os.Exit(1)
+		}
+		cameraAccess = projectAccess
+	}
+	apiOptions := []httpapi.Option{
+		httpapi.WithOperatorCameraViewer(userAuth, cameraAccess, cameraViewer),
 		httpapi.WithOperatorWeb(),
+		httpapi.WithOperatorUSBManualDMX(userAuth, application.Store, usbManual),
+		httpapi.WithScopedOperatorStageAudio(userAuth, application.Store, audioClient, application.SecurityAudit, audioFence, audioScope),
 		httpapi.WithHubIdentity(application.HubSecurity),
 		httpapi.WithFirstOwnerBootstrap(application.HubSecurity, application.SecurityAudit),
 		httpapi.WithUserAuth(userAuth, application.HubSecurity, application.SecurityAudit),
@@ -343,7 +395,22 @@ func main() {
 		httpapi.WithSoftwareRepository(application.Software),
 		httpapi.WithBulkManager(application.Bulk),
 		httpapi.WithStorageHealth(application.StorageHealth),
-	)
+	}
+	if aclMode == projectACLModeQualification {
+		aclAssembly := httpapi.ProjectACLAssembly{
+			Auth: userAuth, Access: projectAccess, Projects: application.Store,
+			Vault: application.Vault, Capsules: showCapsules,
+			CapsuleRoot: filepath.Join(application.Config.DataRoot, "show-capsules"),
+			Audit:       application.SecurityAudit,
+		}
+		if err := aclAssembly.Validate(); err != nil {
+			logger.Error("Project ACL qualification assembly invalid", "error", err)
+			os.Exit(1)
+		}
+		apiOptions = append(apiOptions, httpapi.WithProjectACLAssembly(aclAssembly))
+		logger.Warn("Project ACL qualification mode enabled; production cutover readiness remains blocked until Owner preview and release gates pass")
+	}
+	api := httpapi.New(apiOptions...)
 	operatorHandler := httpapi.AuditDeniedRequests(api.Handler(), userAuth, application.SecurityAudit)
 	operatorCertificate, operatorHost, operatorPin, err := application.HubSecurity.OperatorTLSCertificate(ctx)
 	if err != nil {
@@ -367,7 +434,15 @@ func main() {
 	}
 	logger.Info("StageCore Operator HTTPS listening", "listen", cfg.OperatorTLSListen, "host", operatorHost, "tls_sha256", operatorPin)
 
-	gateway, err := startDeviceGateway(ctx, logger, application, cfg.DeviceListen, deviceErrCh)
+	var tabletCameraViewer *httpapi.ProjectCameraViewer
+	if os.Getenv("STAGECORE_CAMERA_VIEW_TABLETS") == "1" {
+		if cameraViewer == nil {
+			logger.Error("tablet camera viewing requires project camera viewer configuration")
+			os.Exit(1)
+		}
+		tabletCameraViewer = cameraViewer
+	}
+	gateway, err := startDeviceGateway(ctx, logger, application, cfg.DeviceListen, tabletCameraViewer, deviceErrCh)
 	if err != nil {
 		logger.Error("secure device gateway startup failed", "error", err)
 		os.Exit(1)

@@ -93,13 +93,16 @@ function f021ProfileSummary(profile) {
 }
 
 async function f021EnhanceConfiguration() {
+  const view = captureOperatorView("configuration");
   const targetForm = el("targetForm");
+  const current = () => view() && targetForm === el("targetForm");
   if (!targetForm || el("f021ProfileGuide")) return;
 
   let payload;
   try {
     payload = await api("/api/v1/device-profiles");
   } catch (_) {
+    if (!current()) return;
     const warning = document.createElement("div");
     warning.className = "message warn";
     warning.textContent = f021T("device_profiles.unavailable");
@@ -107,6 +110,7 @@ async function f021EnhanceConfiguration() {
     return;
   }
 
+  if (!current() || el("f021ProfileGuide")) return;
   const profiles = (payload.profiles || []).filter((profile) => profile.target && (profile.connection_fields || []).length > 0);
   if (!profiles.length) return;
 
@@ -150,12 +154,15 @@ async function f021EnhanceConfiguration() {
   const preview = el("f021Preview");
   const save = el("f021Save");
   let reviewed = null;
+  let reviewGeneration = 0;
+  let saving = false;
 
   function selectedProfile() {
     return profiles.find((profile) => profile.profile_id === selector.value) || profiles[0];
   }
 
   function invalidateReview(showMessage = false) {
+    ++reviewGeneration;
     reviewed = null;
     save.disabled = true;
     if (showMessage && !preview.classList.contains("hidden")) {
@@ -181,10 +188,14 @@ async function f021EnhanceConfiguration() {
   renderProfile();
 
   el("f021Review").addEventListener("click", async () => {
+    if (!current() || saving) return;
+    invalidateReview();
+    const generation = reviewGeneration;
     try {
       const profile = selectedProfile();
       const values = f021ReadValues(profile, form);
       const result = await api(`/api/v1/device-profiles/${encodeURIComponent(profile.profile_id)}/materialize`, { method: "POST", json: { values } });
+      if (!current() || generation !== reviewGeneration) return;
       reviewed = {
         profileID: profile.profile_id,
         logicalName: el("f021LogicalName").value.trim(),
@@ -196,6 +207,7 @@ async function f021EnhanceConfiguration() {
       preview.innerHTML = `<strong>${esc(f021T("device_profiles.preview"))}</strong><br>${esc(f021T("device_profiles.preview_ready"))} · ${esc(reviewed.logicalName)} · ${esc(result.target.logical_type)}`;
       save.disabled = !editable;
     } catch (error) {
+      if (!current() || generation !== reviewGeneration) return;
       reviewed = null;
       save.disabled = true;
       preview.className = "message error";
@@ -205,7 +217,7 @@ async function f021EnhanceConfiguration() {
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!reviewed || !editable) return;
+    if (!current() || !reviewed || !editable || saving) return;
     try {
       const profile = selectedProfile();
       const values = f021ReadValues(profile, form);
@@ -214,6 +226,8 @@ async function f021EnhanceConfiguration() {
         invalidateReview(true);
         return;
       }
+      saving = true;
+      save.disabled = true;
       await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/targets`, {
         method: "POST",
         json: {
@@ -222,15 +236,23 @@ async function f021EnhanceConfiguration() {
           configuration: reviewed.target.configuration,
         },
       });
+      if (!current()) return;
+      invalidateReview();
       await refreshProjectAndConfiguration();
+      if (!view()) return;
       setMessage(globalMessage, f021T("device_profiles.saved"), "good");
     } catch (error) {
-      configurationError(error);
+      if (view()) configurationError(error);
+    } finally {
+      saving = false;
+      if (current()) save.disabled = !reviewed || !editable;
     }
   });
 }
 
 renderConfiguration = async function f021RenderConfiguration(...args) {
+  const current = captureOperatorView("configuration");
   await f021BaseRenderConfiguration(...args);
+  if (!current()) return;
   await f021EnhanceConfiguration();
 };

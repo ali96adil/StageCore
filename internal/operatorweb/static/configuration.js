@@ -18,17 +18,31 @@ function configurationEditable() {
 
 async function loadConfiguration() {
   const projectID = encodeURIComponent(state.project.project_id);
+  const current = captureOperatorView();
   const configuration = await api(`/api/v1/projects/${projectID}/configuration`);
-  let machineRoles = { roles: [], companions: [] };
+  if (!current()) return null;
+  const emptyHistory = { can_undo: false, can_redo: false };
+  const emptyRoles = { roles: [], companions: [] };
+  let machineRoles = emptyRoles;
+  let routeHistory = emptyHistory, inputHistory = emptyHistory, outputHistory = emptyHistory;
   if (configurationEditable()) {
-    try {
-      machineRoles = await api(`/api/v1/projects/${projectID}/machine-roles`);
-    } catch (_) {}
+    // These reads are independent. A missing history disables only its own controls.
+    const history = (kind) => configuration.revision?.status === "DRAFT"
+      ? api(`/api/v1/projects/${projectID}/${kind}-draft-history`).catch(() => emptyHistory)
+      : emptyHistory;
+    [machineRoles, routeHistory, inputHistory, outputHistory] = await Promise.all([
+      api(`/api/v1/projects/${projectID}/machine-roles`).catch(() => emptyRoles),
+      history("route"), history("input"), history("output"),
+    ]);
+    if (!current()) return null;
   }
   return {
     ...configuration,
     machine_roles: machineRoles.roles || [],
     companions: machineRoles.companions || [],
+    route_history: routeHistory,
+    input_history: inputHistory,
+    output_history: outputHistory,
   };
 }
 
@@ -54,7 +68,14 @@ function optionList(items, valueKey, labeler) {
 }
 
 async function renderConfiguration() {
+  const view = captureOperatorView("configuration");
+  if (!view()) return;
+  const request = state.configurationRequest = {};
   const model = await loadConfiguration();
+  if (!view() || request !== state.configurationRequest || !model) return;
+  request.revision = model.revision;
+  state.displayedConfiguration = request;
+  const current = () => view() && state.displayedConfiguration === request;
   const roleCanEdit = configurationEditable();
   const editable = roleCanEdit && model.revision.status === "DRAFT";
   const disabled = editable ? "" : "disabled";
@@ -67,7 +88,7 @@ async function renderConfiguration() {
     ${roleCanEdit && !editable ? `<div class="message warn">This revision backs a published Runtime Snapshot. Start a routing edit to fork a new Draft and refresh all revision-bound IDs before changing configuration.</div>` : ""}
 
     <div class="grid cards">
-      <article class="card">
+      <article class="card" data-draft-history-scope="none">
         <p class="eyebrow">TARGETS</p><h2>Logical target aliases</h2>
         <form id="targetForm" style="margin-top:14px">
           <div class="form-grid two">
@@ -81,7 +102,7 @@ async function renderConfiguration() {
           <div class="action-editor"><div class="section-title-row"><strong>${esc(target.logical_name)}</strong>${editable ? `<button class="button danger target-remove" type="button" data-alias-id="${esc(target.alias_id)}" data-target-name="${esc(target.logical_name)}">Remove</button>` : ""}</div><p class="muted">${esc(target.logical_type)}</p><pre class="mono muted">${esc(jsonText(target.configuration))}</pre></div>`).join("") : `<div class="empty">No logical targets yet.</div>`}</div>
       </article>
 
-      <article class="card">
+      <article class="card" data-draft-history-scope="input">
         <p class="eyebrow">INPUTS</p><h2>Runtime input definitions</h2>
         <form id="inputForm" data-input-id="" style="margin-top:14px">
           <div class="form-grid two">
@@ -93,11 +114,15 @@ async function renderConfiguration() {
           <label>Value schema JSON<textarea id="inputSchema" class="mono" rows="3" ${disabled}>{}</textarea></label>
           <div class="row-actions"><button id="inputSubmit" class="button primary" type="submit" ${disabled}>Add input</button><button id="inputCancelEdit" class="button ghost hidden" type="button" ${disabled}>Cancel edit</button></div>
         </form>
+        <div class="row-actions" aria-label="${f001Translate("Input Draft history")}">
+          <button id="inputHistoryUndo" class="button ghost" type="button" aria-keyshortcuts="Control+Z Meta+Z" ${!editable || !model.input_history?.can_undo ? "disabled" : ""}>${f001Translate("Undo input change")}</button>
+          <button id="inputHistoryRedo" class="button ghost" type="button" aria-keyshortcuts="Control+Shift+Z Control+Y Meta+Shift+Z Meta+Y" ${!editable || !model.input_history?.can_redo ? "disabled" : ""}>${f001Translate("Redo input change")}</button>
+        </div>
         <div class="actions-editor" style="margin-top:14px">${(model.inputs || []).length ? model.inputs.map((input) => `
           <div class="action-editor"><div class="section-title-row"><strong>${esc(input.name)}</strong>${editable ? `<div class="row-actions"><button class="button ghost input-edit" type="button" data-input-id="${esc(input.input_id)}">Edit</button><button class="button danger input-remove" type="button" data-input-id="${esc(input.input_id)}">Remove</button></div>` : ""}</div><p class="muted">${esc(input.source_ref)} · ${esc(input.event_type)} · ${input.enabled ? "ENABLED" : "DISABLED"}</p><p class="mono muted">${esc(input.input_id)}</p></div>`).join("") : `<div class="empty">No inputs yet.</div>`}</div>
       </article>
 
-      <article class="card">
+      <article class="card" data-draft-history-scope="output">
         <p class="eyebrow">OUTPUTS</p><h2>Capability outputs</h2>
         <form id="outputForm" data-output-id="" style="margin-top:14px">
           <div class="form-grid two">
@@ -112,14 +137,18 @@ async function renderConfiguration() {
             <button id="outputCancelEdit" class="button ghost hidden" type="button" ${disabled}>Cancel edit</button>
           </div>
         </form>
+        <div class="row-actions" aria-label="${f001Translate("Output Draft history")}">
+          <button id="outputHistoryUndo" class="button ghost" type="button" aria-keyshortcuts="Control+Z Meta+Z" ${!editable || !model.output_history?.can_undo ? "disabled" : ""}>${f001Translate("Undo output change")}</button>
+          <button id="outputHistoryRedo" class="button ghost" type="button" aria-keyshortcuts="Control+Shift+Z Control+Y Meta+Shift+Z Meta+Y" ${!editable || !model.output_history?.can_redo ? "disabled" : ""}>${f001Translate("Redo output change")}</button>
+        </div>
         <div class="actions-editor" style="margin-top:14px">${(model.outputs || []).length ? model.outputs.map((output) => `
           <div class="action-editor">
-            <div class="section-title-row"><strong>${esc(output.name)}</strong>${editable ? `<button class="button ghost output-edit" type="button" data-output-id="${esc(output.output_id)}">Edit</button>` : ""}</div>
+            <div class="section-title-row"><strong>${esc(output.name)}</strong>${editable ? `<div class="row-actions"><button class="button ghost output-edit" type="button" data-output-id="${esc(output.output_id)}">Edit</button><button class="button danger output-remove" type="button" data-output-id="${esc(output.output_id)}" data-output-name="${esc(output.name)}">Remove</button></div>` : ""}</div>
             <p class="muted">${esc(output.target_ref)} · ${esc(output.capability_key)}</p><p class="mono muted">${esc(output.output_id)}</p>
           </div>`).join("") : `<div class="empty">No outputs yet.</div>`}</div>
       </article>
 
-      <article class="card">
+      <article class="card" data-draft-history-scope="route">
         <p class="eyebrow">ROUTES</p><h2>Input → Cue/Output</h2>
         <form id="routeForm" data-route-id="" style="margin-top:14px">
           <div class="form-grid two">
@@ -137,6 +166,10 @@ async function renderConfiguration() {
           <label>Action parameters JSON<textarea id="routeParameters" class="mono" rows="3" ${disabled}>{}</textarea></label>
           <div class="row-actions"><button id="routeSubmit" class="button primary" type="submit" ${disabled}>Add route</button><button id="routeCancelEdit" class="button ghost hidden" type="button" ${disabled}>Cancel edit</button></div>
         </form>
+        <div class="row-actions" aria-label="${f001Translate("Route Draft history")}">
+          <button id="routeHistoryUndo" class="button ghost" type="button" aria-keyshortcuts="Control+Z Meta+Z" ${!editable || !model.route_history?.can_undo ? "disabled" : ""}>${f001Translate("Undo routing change")}</button>
+          <button id="routeHistoryRedo" class="button ghost" type="button" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Y Meta+Shift+Z" ${!editable || !model.route_history?.can_redo ? "disabled" : ""}>${f001Translate("Redo routing change")}</button>
+        </div>
         <div class="actions-editor" style="margin-top:14px">${(model.routes || []).length ? model.routes.map((route) => `
           <div class="action-editor"><div class="section-title-row"><strong>${esc(route.name)}</strong><div class="row-actions">${pill(route.enabled ? "ENABLED" : "DISABLED", route.enabled ? "good" : "neutral")}${editable && (route.actions || []).length === 1 ? `<button class="button ghost route-edit" type="button" data-route-id="${esc(route.route_id)}">Edit</button>` : ""}${editable ? `<button class="button ghost route-toggle" type="button" data-route-id="${esc(route.route_id)}">${route.enabled ? "Disable" : "Enable"}</button><button class="button danger route-remove" type="button" data-route-id="${esc(route.route_id)}">Remove</button>` : ""}</div></div><p class="muted">Input ${esc(route.input_id)} · ${esc(route.priority_class)} · ${(route.actions || []).length} action(s)</p><p class="mono muted">${esc(route.route_id)}</p></div>`).join("") : `<div class="empty">No routes yet.</div>`}</div>
       </article>
@@ -221,15 +254,77 @@ async function renderConfiguration() {
     </div>`;
 
   el("refreshConfiguration").addEventListener("click", () => renderConfiguration().catch(configurationError));
+  el("routeHistoryUndo").addEventListener("click", async () => {
+    try {
+      if (!current()) return;
+      await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/route-draft-history`, {
+        method: "POST", json: { direction: "UNDO" },
+      });
+      if (!current()) return;
+      await refreshProjectAndConfiguration();
+    } catch (error) { if (view()) configurationError(error); }
+  });
+  el("routeHistoryRedo").addEventListener("click", async () => {
+    try {
+      if (!current()) return;
+      await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/route-draft-history`, {
+        method: "POST", json: { direction: "REDO" },
+      });
+      if (!current()) return;
+      await refreshProjectAndConfiguration();
+    } catch (error) { if (view()) configurationError(error); }
+  });
+  el("inputHistoryUndo").addEventListener("click", async () => {
+    try {
+      if (!current()) return;
+      await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/input-draft-history`, {
+        method: "POST", json: { direction: "UNDO" },
+      });
+      if (!current()) return;
+      await refreshProjectAndConfiguration();
+    } catch (error) { if (view()) configurationError(error); }
+  });
+  el("inputHistoryRedo").addEventListener("click", async () => {
+    try {
+      if (!current()) return;
+      await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/input-draft-history`, {
+        method: "POST", json: { direction: "REDO" },
+      });
+      if (!current()) return;
+      await refreshProjectAndConfiguration();
+    } catch (error) { if (view()) configurationError(error); }
+  });
+  el("outputHistoryUndo").addEventListener("click", async () => {
+    try {
+      if (!current()) return;
+      await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/output-draft-history`, {
+        method: "POST", json: { direction: "UNDO" },
+      });
+      if (!current()) return;
+      await refreshProjectAndConfiguration();
+    } catch (error) { if (view()) configurationError(error); }
+  });
+  el("outputHistoryRedo").addEventListener("click", async () => {
+    try {
+      if (!current()) return;
+      await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/output-draft-history`, {
+        method: "POST", json: { direction: "REDO" },
+      });
+      if (!current()) return;
+      await refreshProjectAndConfiguration();
+    } catch (error) { if (view()) configurationError(error); }
+  });
   el("jumpMachineRoles")?.addEventListener("click", () => document.getElementById("machineRolesCard")?.scrollIntoView({ behavior: "smooth", block: "start" }));
   const startButton = el("startRoutingEdit");
   if (startButton) {
     startButton.addEventListener("click", async () => {
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/configuration/draft`, { method: "POST" });
+        if (!current()) return;
         await refreshProjectAndConfiguration();
-        setMessage(globalMessage, "New routing Draft created. The published Runtime Snapshot remains unchanged.", "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, "New routing Draft created. The published Runtime Snapshot remains unchanged.", "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   }
   const machineRoleForm = el("machineRoleForm");
@@ -294,6 +389,7 @@ async function renderConfiguration() {
       }
       const roleID = machineRoleForm.dataset.roleId || "";
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/machine-roles${roleID ? `/${encodeURIComponent(roleID)}` : ""}`, {
           method: roleID ? "PUT" : "POST",
           json: {
@@ -303,9 +399,10 @@ async function renderConfiguration() {
             required: el("machineRoleRequired").checked,
           },
         });
+        if (!current()) return;
         await renderConfiguration();
-        setMessage(globalMessage, roleID ? "Machine Role updated. Stable role key and historical references were preserved." : "Machine Role created. Add it as a Cue target from the Role card when a routing Draft is open.", "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, roleID ? "Machine Role updated. Stable role key and historical references were preserved." : "Machine Role created. Add it as a Cue target from the Role card when a routing Draft is open.", "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   }
 
@@ -315,12 +412,14 @@ async function renderConfiguration() {
       const role = (model.machine_roles || []).find((item) => item.machine_role_id === roleID);
       if (!roleID || !window.confirm(`Retire Machine Role “${role?.role_key || roleID}”? It will remain in history but cannot be assigned or executed until restored.`)) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/machine-roles/${encodeURIComponent(roleID)}/retire`, {
           method: "POST", json: { confirm: "RETIRE" },
         });
+        if (!current()) return;
         await renderConfiguration();
-        setMessage(globalMessage, "Machine Role retired.", "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, "Machine Role retired.", "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
 
@@ -329,10 +428,12 @@ async function renderConfiguration() {
       const roleID = button.dataset.roleId || "";
       if (!roleID) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/machine-roles/${encodeURIComponent(roleID)}/restore`, { method: "POST" });
+        if (!current()) return;
         await renderConfiguration();
-        setMessage(globalMessage, "Machine Role restored. Reassign and re-run Preflight before SHOW.", "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, "Machine Role restored. Reassign and re-run Preflight before SHOW.", "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
 
@@ -342,10 +443,12 @@ async function renderConfiguration() {
       const role = (model.machine_roles || []).find((item) => item.machine_role_id === roleID);
       if (!roleID || !window.confirm(`Permanently remove retired Machine Role “${role?.role_key || roleID}”? This succeeds only when no assignment history, target, environment, live source, media requirement or Runtime Snapshot references it.`)) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/machine-roles/${encodeURIComponent(roleID)}?confirm=true`, { method: "DELETE" });
+        if (!current()) return;
         await renderConfiguration();
-        setMessage(globalMessage, "Unreferenced retired Machine Role removed.", "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, "Unreferenced retired Machine Role removed.", "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
 
@@ -359,13 +462,15 @@ async function renderConfiguration() {
         return;
       }
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/machine-roles/${encodeURIComponent(roleID)}/assignment`, {
           method: "POST",
           json: { companion_id: companionID },
         });
+        if (!current()) return;
         await renderConfiguration();
-        setMessage(globalMessage, "Companion assigned to Machine Role.", "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, "Companion assigned to Machine Role.", "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
 
@@ -375,12 +480,14 @@ async function renderConfiguration() {
       const roleID = row?.dataset.roleId || "";
       if (!roleID || !window.confirm("Release this Companion from the Machine Role?")) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/machine-roles/${encodeURIComponent(roleID)}/assignment`, {
           method: "DELETE",
         });
+        if (!current()) return;
         await renderConfiguration();
-        setMessage(globalMessage, "Machine Role assignment released.", "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, "Machine Role assignment released.", "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
 
@@ -390,6 +497,7 @@ async function renderConfiguration() {
       const roleKey = button.dataset.roleKey || "";
       if (!roleID || !roleKey) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/targets`, {
           method: "POST",
           json: {
@@ -399,9 +507,10 @@ async function renderConfiguration() {
             configuration: { machine_role_id: roleID },
           },
         });
+        if (!current()) return;
         await refreshProjectAndConfiguration();
-        setMessage(globalMessage, `Machine Role ${roleKey} is now available as a Cue target.`, "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, `Machine Role ${roleKey} is now available as a Cue target.`, "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
 
@@ -409,19 +518,23 @@ async function renderConfiguration() {
   el("targetForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
+      if (!current()) return;
       await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/targets`, { method: "POST", json: { logical_name: el("targetName").value.trim(), logical_type: el("targetType").value.trim(), configuration: parseJSONField(el("targetConfig").value, "Target configuration") } });
+      if (!current()) return;
       await refreshProjectAndConfiguration();
-    } catch (error) { configurationError(error); }
+    } catch (error) { if (view()) configurationError(error); }
   });
   document.querySelectorAll(".target-remove").forEach((button) => {
     button.addEventListener("click", async () => {
       const targetName = button.dataset.targetName || "this target";
       if (!window.confirm(`Remove ${targetName}? Published Runtime Snapshots remain unchanged.`)) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/targets/${encodeURIComponent(button.dataset.aliasId)}?confirm=true`, { method: "DELETE" });
+        if (!current()) return;
         await refreshProjectAndConfiguration();
-        setMessage(globalMessage, `Removed target ${targetName}.`, "good");
-      } catch (error) { configurationError(error); }
+        if (view()) setMessage(globalMessage, `Removed target ${targetName}.`, "good");
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
   const inputForm = el("inputForm");
@@ -454,9 +567,11 @@ async function renderConfiguration() {
       const input = (model.inputs || []).find((item) => item.input_id === button.dataset.inputId);
       if (!input || !window.confirm(`Remove input "${input.name}"? Removal is blocked while any Route still references it.`)) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/inputs/${encodeURIComponent(input.input_id)}?confirm=true`, { method: "DELETE" });
+        if (!current()) return;
         await refreshProjectAndConfiguration();
-      } catch (error) { configurationError(error); }
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
   el("inputCancelEdit").addEventListener("click", resetInputEditor);
@@ -464,6 +579,7 @@ async function renderConfiguration() {
     event.preventDefault();
     const inputID = inputForm.dataset.inputId || "";
     try {
+      if (!current()) return;
       await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/inputs${inputID ? `/${encodeURIComponent(inputID)}` : ""}`, {
         method: inputID ? "PUT" : "POST",
         json: {
@@ -474,8 +590,9 @@ async function renderConfiguration() {
           enabled: el("inputEnabled").checked,
         },
       });
+      if (!current()) return;
       await refreshProjectAndConfiguration();
-    } catch (error) { configurationError(error); }
+    } catch (error) { if (view()) configurationError(error); }
   });
   const outputForm = el("outputForm");
   const resetOutputEditor = () => {
@@ -502,11 +619,24 @@ async function renderConfiguration() {
       outputForm.scrollIntoView({ behavior: "smooth", block: "center" });
     });
   });
+  document.querySelectorAll(".output-remove").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const outputName = button.dataset.outputName || "this output";
+      if (!window.confirm(`Remove output "${outputName}"? Removal is blocked while a Route still references it.`)) return;
+      try {
+        if (!current()) return;
+        await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/outputs/${encodeURIComponent(button.dataset.outputId)}?confirm=true`, { method: "DELETE" });
+        if (!current()) return;
+        await refreshProjectAndConfiguration();
+      } catch (error) { if (view()) configurationError(error); }
+    });
+  });
   el("outputCancelEdit").addEventListener("click", resetOutputEditor);
   outputForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const outputID = outputForm.dataset.outputId || "";
     try {
+      if (!current()) return;
       await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/outputs${outputID ? `/${encodeURIComponent(outputID)}` : ""}`, {
         method: outputID ? "PUT" : "POST",
         json: {
@@ -517,8 +647,9 @@ async function renderConfiguration() {
           criticality: el("outputCriticality").value,
         },
       });
+      if (!current()) return;
       await refreshProjectAndConfiguration();
-    } catch (error) { configurationError(error); }
+    } catch (error) { if (view()) configurationError(error); }
   });
   const routeForm = el("routeForm");
   const routePayload = (route, enabled = route.enabled) => ({
@@ -597,12 +728,14 @@ async function renderConfiguration() {
       const route = (model.routes || []).find((item) => item.route_id === button.dataset.routeId);
       if (!route) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/routes/${encodeURIComponent(route.route_id)}`, {
           method: "PUT",
           json: routePayload(route, !route.enabled),
         });
+        if (!current()) return;
         await refreshProjectAndConfiguration();
-      } catch (error) { configurationError(error); }
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
   document.querySelectorAll(".route-remove").forEach((button) => {
@@ -610,9 +743,11 @@ async function renderConfiguration() {
       const route = (model.routes || []).find((item) => item.route_id === button.dataset.routeId);
       if (!route || !window.confirm(`Remove Route "${route.name}" from this Draft?`)) return;
       try {
+        if (!current()) return;
         await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/routes/${encodeURIComponent(route.route_id)}?confirm=true`, { method: "DELETE" });
+        if (!current()) return;
         await refreshProjectAndConfiguration();
-      } catch (error) { configurationError(error); }
+      } catch (error) { if (view()) configurationError(error); }
     });
   });
   el("routeCancelEdit").addEventListener("click", resetRouteEditor);
@@ -632,6 +767,7 @@ async function renderConfiguration() {
     try {
       const delayMS = Number.parseInt(el("routeDelay").value || "0", 10);
       const debounceMS = Number.parseInt(el("routeDebounce").value || "0", 10);
+      if (!current()) return;
       await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/routes${routeID ? `/${encodeURIComponent(routeID)}` : ""}`, {
         method: routeID ? "PUT" : "POST",
         json: {
@@ -647,13 +783,19 @@ async function renderConfiguration() {
           actions: [action],
         },
       });
+      if (!current()) return;
       await refreshProjectAndConfiguration();
-    } catch (error) { configurationError(error); }
+    } catch (error) { if (view()) configurationError(error); }
   });
 }
 
 async function refreshProjectAndConfiguration() {
+  const current = captureOperatorView("configuration");
+  if (!current()) return;
+  const request = state.configurationRefresh = {};
   const projectPayload = await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}`);
+  if (!current() || request !== state.configurationRefresh ||
+      projectPayload.project?.project_id !== state.project?.project_id) return;
   state.project = projectPayload.project;
   await renderConfiguration();
 }
@@ -666,7 +808,42 @@ navigate = async function stagecoreConfigurationNavigate(page) {
   if (page !== "configuration") return stagecoreConfigurationNavigateBase(page);
   if (!state.project) return;
   setPage(page);
+  const current = captureOperatorView();
+  content.replaceChildren();
   setMessage(globalMessage, "");
   try { await renderConfiguration(); }
-  catch (error) { configurationError(error); }
+  catch (error) { if (current()) configurationError(error); }
 };
+
+const configurationDraftHistoryButtonIDs = {
+  route: {undo: "routeHistoryUndo", redo: "routeHistoryRedo"},
+  input: {undo: "inputHistoryUndo", redo: "inputHistoryRedo"},
+  output: {undo: "outputHistoryUndo", redo: "outputHistoryRedo"},
+};
+let activeConfigurationDraftHistoryScope = "route";
+const rememberConfigurationDraftHistoryScope = (event) => {
+  const card = event.target?.closest?.(".card");
+  if (card) activeConfigurationDraftHistoryScope = card.dataset.draftHistoryScope || "";
+};
+document.addEventListener("focusin", rememberConfigurationDraftHistoryScope);
+document.addEventListener("pointerdown", rememberConfigurationDraftHistoryScope);
+
+document.addEventListener("keydown", (event) => {
+  if (state.page !== "configuration" || event.defaultPrevented || event.isComposing ||
+      !(event.ctrlKey || event.metaKey) || event.altKey || document.querySelector("dialog[open]")) return;
+  const target = event.target;
+  if (target?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(String(target?.tagName || "").toUpperCase()) ||
+      target?.closest?.("input,textarea,select,[contenteditable='true']")) return;
+  const key = String(event.code || event.key || "").toLowerCase();
+  const isUndo = key === "keyz" || key === "z";
+  const isRedo = key === "keyy" || key === "y";
+  const wantsUndo = isUndo && !event.shiftKey;
+  const wantsRedo = (isRedo && !event.shiftKey) || (isUndo && event.shiftKey);
+  if (!wantsUndo && !wantsRedo) return;
+  const scope = event.target?.closest?.(".card")?.dataset?.draftHistoryScope || activeConfigurationDraftHistoryScope;
+  const buttonID = configurationDraftHistoryButtonIDs[scope]?.[wantsUndo ? "undo" : "redo"];
+  const button = buttonID ? document.getElementById(buttonID) : null;
+  if (!button || button.disabled) return;
+  event.preventDefault();
+  button.click();
+});

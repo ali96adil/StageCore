@@ -15,6 +15,7 @@
       callboardTitle: "Stage Display / Callboard",
       callboardSub: "Send messages, countdowns and alerts to one display, a group, or every display.",
       videoTitle: "Live Video Sources",
+      openProtectedCamera: "Open project camera",
       videoSub: "Define camera/capture/stream sources and assign execution to a capable Render Node or StageCore Native Visual Machine Role.",
       networkTitle: "Stage Network Cockpit",
       networkSub: "Latest bounded observations for Hub, Companion, Stage Devices, live sources and endpoints.",
@@ -236,6 +237,7 @@
       callboardTitle: "شاشة المسرح / Callboard",
       callboardSub: "أرسل رسالة أو عدّاً تنازلياً أو تنبيهاً لشاشة واحدة أو مجموعة أو لكل الشاشات.",
       videoTitle: "مصادر الفيديو الحي",
+      openProtectedCamera: "افتح كاميرا المشروع",
       videoSub: "عرّف الكاميرا أو كرت الالتقاط أو البث الشبكي وحدد Render Node للتنفيذ عند الحاجة.",
       networkTitle: "مراقبة شبكة المسرح",
       networkSub: "آخر حالة مسجلة للـHub والـCompanion وأجهزة المسرح ومصادر الفيديو ونقاط الاتصال.",
@@ -1670,6 +1672,20 @@
       </form>` : ""}
       ${sources.length ? `<div class="phase4-grid">${sources.map((source) => sourceCard(source, editable, roles, devices)).join("")}</div>` : `<div class="phase4-empty">${esc(t("noSources"))}</div>`}`;
 
+    const viewer = document.createElement("section");
+    const viewURL = `/api/v1/projects/${encodeURIComponent(projectID)}/camera-relay/stream`;
+    body.prepend(viewer);
+    fetch(viewURL, { method: "HEAD", cache: "no-store" }).then((response) => {
+      if (response.status !== 204 || !viewer.isConnected || currentProjectID() !== projectID) return;
+      const link = document.createElement("a");
+      link.className = "button ghost";
+      link.href = viewURL;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = t("openProtectedCamera");
+      viewer.append(link);
+    }).catch(() => {});
+
     const form = document.getElementById("liveSourceForm");
     const resetEditor = () => {
       if (!form) return;
@@ -1848,13 +1864,11 @@
 
   async function injectDraftDiscard() {
     if (state.user?.role !== "OWNER" || !state.project || state.page !== "configuration") return;
-    let model;
-    try {
-      model = await loadConfiguration();
-    } catch (_) {
-      return;
-    }
-    const revision = model?.revision;
+    const view = captureOperatorView("configuration");
+    const displayed = state.displayedConfiguration;
+    const current = () => view() && displayed === state.displayedConfiguration;
+    // Use the revision already displayed, never a second read of a newer Draft.
+    const revision = displayed?.revision;
     if (!revision || revision.status !== "DRAFT" || !revision.parent_revision_id) return;
     const target = document.getElementById("content");
     if (!target || target.querySelector("#discardDraftZone")) return;
@@ -1868,6 +1882,7 @@
       <button id="discardDraftButton" class="button danger" type="button">${esc(t("discardDraft"))}</button>`;
     target.appendChild(zone);
     document.getElementById("discardDraftButton")?.addEventListener("click", async () => {
+      if (!current() || !zone.isConnected) return;
       const confirmation = t("discardConfirm", { draft: revision.revision_id, parent: revision.parent_revision_id });
       if (!globalThis.confirm(confirmation)) return;
       const reason = globalThis.prompt(t("discardReason"), "") ?? "";
@@ -1878,12 +1893,12 @@
           method: "DELETE",
           body: JSON.stringify({ reason }),
         });
-        await loadProjects();
+        if (!current() || !await loadProjects() || !current()) return;
         state.project = state.projects.find((project) => (project.project_id || project.id) === currentProjectID()) || state.project;
         await window.renderConfiguration();
-        setMessage(globalMessage, t("draftDiscarded"), "success");
+        if (view()) setMessage(globalMessage, t("draftDiscarded"), "success");
       } catch (error) {
-        setMessage(globalMessage, errorMessage(error), "error");
+        if (view()) setMessage(globalMessage, errorMessage(error), "error");
         button.disabled = false;
       }
     });
@@ -1893,8 +1908,9 @@
     const base = window.renderConfiguration;
     if (typeof base !== "function" || base.__phase4Wrapped) return;
     const wrapped = async function (...args) {
+      const current = captureOperatorView("configuration");
       const result = await base.apply(this, args);
-      await injectDraftDiscard();
+      if (current()) await injectDraftDiscard();
       return result;
     };
     wrapped.__phase4Wrapped = true;
