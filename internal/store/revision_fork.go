@@ -24,12 +24,28 @@ func (s *Store) EnsureProjectDraft(ctx context.Context, projectID, createdBy, ch
 
 // EnsureProjectDraftWithStatus also reports whether this call committed a new successor revision.
 func (s *Store) EnsureProjectDraftWithStatus(ctx context.Context, projectID, createdBy, changeNote string) (domain.ProjectRevision, bool, error) {
+	return s.ensureProjectDraft(ctx, projectID, createdBy, changeNote, "", nil)
+}
+
+// EnsureCueReorderDraft returns the actual source-to-successor Cue identities
+// from this fork. Inferring them from positions after commit is unsafe because
+// a second editor can reorder the successor before the first editor reads it.
+func (s *Store) EnsureCueReorderDraft(ctx context.Context, projectID, createdBy, sourceID string) (domain.ProjectRevision, bool, map[string]string, error) {
+	ids := make(map[string]string)
+	revision, forked, err := s.ensureProjectDraft(ctx, projectID, createdBy, "Operator Web Cue reorder after Publish", sourceID, ids)
+	return revision, forked, ids, err
+}
+
+func (s *Store) ensureProjectDraft(ctx context.Context, projectID, createdBy, changeNote, expectedSource string, mapped map[string]string) (domain.ProjectRevision, bool, error) {
 	if err := s.RequireProjectConfigurationMutable(ctx, projectID); err != nil {
 		return domain.ProjectRevision{}, false, err
 	}
 	project, err := s.GetProject(ctx, projectID)
 	if err != nil {
 		return domain.ProjectRevision{}, false, err
+	}
+	if expectedSource != "" && expectedSource != project.CurrentRevisionID {
+		return domain.ProjectRevision{}, false, domain.ErrConflict
 	}
 	source, err := s.GetRevision(ctx, project.CurrentRevisionID)
 	if err != nil {
@@ -335,6 +351,11 @@ func (s *Store) EnsureProjectDraftWithStatus(ctx context.Context, projectID, cre
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.ProjectRevision{}, false, fmt.Errorf("commit draft fork: %w", err)
+	}
+	if mapped != nil {
+		for oldID, newID := range cueIDs {
+			mapped[oldID] = newID
+		}
 	}
 	return domain.ProjectRevision{
 		ID: newRevisionID, ProjectID: projectID, RevisionNumber: nextNumber,

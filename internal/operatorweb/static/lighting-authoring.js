@@ -126,11 +126,18 @@
     if (!state.project) return;
     setPage("lighting-cues");
     const projectID = pid();
-    const [nextControllerModel, nextCueModel, nextAllCueModel] = await loadModels(projectID);
-    if (pid() !== projectID) return;
-    controllerModel = nextControllerModel;
-    cueModel = nextCueModel;
-    allCueModel = nextAllCueModel;
+    const current = captureOperatorView("lighting-cues");
+    try {
+      const [nextControllerModel, nextCueModel, nextAllCueModel] = await loadModels(projectID);
+      if (pid() !== projectID) return;
+      if (!current()) return;
+      controllerModel = nextControllerModel;
+      cueModel = nextCueModel;
+      allCueModel = nextAllCueModel;
+    } catch (error) {
+      if (current()) throw error;
+      return;
+    }
     const cues = cueModel.cues || [];
     content.innerHTML = `<div class="page-head lighting-cues-head">
       <div><p class="eyebrow">LIGHTING AUTHORING</p><h1>${esc(tx("title"))}</h1><p>${esc(tx("sub"))}</p></div>
@@ -144,14 +151,15 @@
   }
 
   function bindCueList() {
-    document.getElementById("lightingCuesRefresh")?.addEventListener("click", () => renderLightingCues().catch(showGlobalError));
-    document.getElementById("lightingNewCue")?.addEventListener("click", () => renderLightingEditor(null));
+    const current = captureOperatorView("lighting-cues");
+    document.getElementById("lightingCuesRefresh")?.addEventListener("click", () => current() && renderLightingCues().catch(showGlobalError));
+    document.getElementById("lightingNewCue")?.addEventListener("click", () => current() && renderLightingEditor(null));
     document.querySelectorAll(".lighting-cue-card").forEach((card) => {
       const cue = (cueModel.cues || []).find((item) => item.cue_id === card.dataset.cueId);
-      card.querySelector(".lighting-cue-edit")?.addEventListener("click", () => renderLightingEditor(cue));
-      card.querySelector(".lighting-cue-duplicate")?.addEventListener("click", () => duplicateCue(cue));
-      card.querySelector(".lighting-cue-delete")?.addEventListener("click", () => deleteCue(cue));
-      card.querySelectorAll(".lighting-cue-move").forEach((button) => button.addEventListener("click", () => moveCue(cue, button.dataset.direction)));
+      card.querySelector(".lighting-cue-edit")?.addEventListener("click", () => current() && renderLightingEditor(cue));
+      card.querySelector(".lighting-cue-duplicate")?.addEventListener("click", () => current() && duplicateCue(cue));
+      card.querySelector(".lighting-cue-delete")?.addEventListener("click", () => current() && deleteCue(cue));
+      card.querySelectorAll(".lighting-cue-move").forEach((button) => button.addEventListener("click", () => current() && moveCue(cue, button.dataset.direction)));
     });
   }
 
@@ -175,9 +183,12 @@
         <div id="lightingCueControls"></div>
       </section>`;
     renderOperationControls(model);
-    document.getElementById("lightingCueBack")?.addEventListener("click", () => renderLightingCues().catch(showGlobalError));
+    const current = captureOperatorView("lighting-cues");
+    document.getElementById("lightingCueBack")?.addEventListener("click", () => current() && renderLightingCues().catch(showGlobalError));
     document.getElementById("lightingCueOperation")?.addEventListener("change", (event) => renderOperationControls({ command_type: event.target.value, fade_ms: event.target.value === "LIGHTING_CHANNELS_FADE" ? 1200 : 0, levels: {}, device_ids: [] }));
-    document.getElementById("lightingCueSave")?.addEventListener("click", saveCue);
+    document.getElementById("lightingCueSave")?.addEventListener("click", () => {
+      if (current()) return saveCue();
+    });
   }
 
   function renderOperationControls(model) {
@@ -397,6 +408,10 @@
     const name = document.getElementById("lightingCueName")?.value.trim() || "";
     if (!name) { setMessage(message, tx("name"), "warn"); return; }
     const button = document.getElementById("lightingCueSave");
+    if (button?.disabled) return;
+    const current = captureOperatorView("lighting-cues");
+    if (!current()) return;
+    const label = document.getElementById("lightingCueLabel")?.value.trim() || "";
     if (button) button.disabled = true;
     try {
       const request = readOperation();
@@ -404,6 +419,7 @@
         method: "POST", json: { ...request, execution_mode: "PARALLEL_BARRIER" },
       });
       if (!editor.isConnected || pid() !== projectID) return;
+      if (!current()) return;
       const descriptors = translated.actions || [];
       if (!descriptors.length) throw new Error("LIGHTING_ACTION_TRANSLATION_FAILED");
       const cueID = editor.dataset.cueId || "";
@@ -426,7 +442,7 @@
       }).sort((a, b) => a.order_index - b.order_index);
       actions.forEach((action, index) => { action.order_index = index; });
       const body = {
-        display_label: document.getElementById("lightingCueLabel")?.value.trim() || "",
+        display_label: label,
         name, order_index: Number(editor.dataset.orderIndex || 0), cue_type: existing?.cue_type || "LIGHTING_SCENE",
         criticality: request.command_type === "LIGHTING_BLACKOUT" ? "CRITICAL" : (existing?.criticality || "NORMAL"),
         enabled: existing?.enabled ?? true, execution_policy: existing?.execution_policy || {},
@@ -434,45 +450,60 @@
       };
       await api(`/api/v1/projects/${encodeURIComponent(projectID)}/cues${cueID ? `/${encodeURIComponent(cueID)}` : ""}`, { method: cueID ? "PUT" : "POST", json: body });
       if (!editor.isConnected || pid() !== projectID) return;
+      if (!current()) return;
       await renderLightingCues(tx("saved"), "success");
     } catch (error) {
-      if (editor.isConnected && pid() === projectID) setMessage(message, lightingErrorMessage(error), "error");
+      if (current() && editor.isConnected && pid() === projectID) setMessage(message, lightingErrorMessage(error), "error");
     }
     finally { if (button?.isConnected) button.disabled = false; }
   }
 
   async function duplicateCue(cue) {
+    const current = captureOperatorView("lighting-cues");
+    if (!current() || !(cueModel.cues || []).includes(cue)) return;
     try {
       await api(`/api/v1/projects/${encodeURIComponent(pid())}/cues/${encodeURIComponent(cue.cue_id)}/duplicate`, {
         method: "POST", json: { display_label: cue.display_label ? `${cue.display_label} copy` : "", name: `${cue.name} Copy`, order_index: nextOrderIndex() },
       });
-      await renderLightingCues(tx("duplicated"), "success");
-    } catch (error) { showGlobalError(error); }
+      if (current()) await renderLightingCues(tx("duplicated"), "success");
+    } catch (error) { if (current()) showGlobalError(error); }
   }
 
   async function deleteCue(cue) {
+    const current = captureOperatorView("lighting-cues");
     if (!window.confirm(tx("confirmDelete"))) return;
+    if (!current() || !(cueModel.cues || []).includes(cue)) return;
     try {
       await api(`/api/v1/projects/${encodeURIComponent(pid())}/cues/${encodeURIComponent(cue.cue_id)}?confirm=true`, { method: "DELETE" });
-      await renderLightingCues(tx("deleted"), "success");
-    } catch (error) { showGlobalError(error); }
+      if (current()) await renderLightingCues(tx("deleted"), "success");
+    } catch (error) { if (current()) showGlobalError(error); }
   }
 
   async function moveCue(cue, direction) {
+    const current = captureOperatorView("lighting-cues");
+    if (!current() || !(cueModel.cues || []).includes(cue)) return;
     try {
-      const payload = await api(`/api/v1/projects/${encodeURIComponent(pid())}/cues`);
-      const all = payload.cues || [];
+      const all = allCueModel.cues || [];
       const lighting = (cueModel.cues || []).slice().sort((a, b) => a.order_index - b.order_index);
       const index = lighting.findIndex((item) => item.cue_id === cue.cue_id);
       const other = lighting[index + (direction === "up" ? -1 : 1)];
       if (!other) return;
-      const ids = all.map((item) => item.cue_id);
+      const expected = all.map(item => item.cue_id);
+      const ids = [...expected];
       const a = ids.indexOf(cue.cue_id); const b = ids.indexOf(other.cue_id);
       if (a < 0 || b < 0) throw new Error("LIGHTING_CUE_REORDER_MAPPING_FAILED");
       [ids[a], ids[b]] = [ids[b], ids[a]];
-      await api(`/api/v1/projects/${encodeURIComponent(pid())}/cues/reorder`, { method: "POST", json: { cue_ids: ids } });
-      await renderLightingCues(tx("reordered"), "success");
-    } catch (error) { showGlobalError(error); }
+      await api(`/api/v1/projects/${encodeURIComponent(pid())}/cues/reorder`, { method: "POST", json: { cue_ids: ids, expected_cue_ids: expected } });
+      if (current()) await renderLightingCues(tx("reordered"), "success");
+    } catch (error) {
+      if (!current()) return;
+      if (error.payload?.error_code === "CUE_ORDER_CHANGED") {
+        await renderLightingCues(lang() === "ar" ? "تغيّر ترتيب الكيوهات. راجع القائمة المحدّثة." :
+          "Cue order changed. Review the refreshed list.", "warn").catch(showGlobalError);
+        return;
+      }
+      showGlobalError(error);
+    }
   }
 
   function showGlobalError(error) { setMessage(globalMessage, errorMessage(error), "error"); }

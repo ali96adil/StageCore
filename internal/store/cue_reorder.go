@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
+
 	"github.com/ali96adil/StageCore/internal/capability"
 
 	"github.com/ali96adil/StageCore/internal/domain"
@@ -13,6 +15,12 @@ import (
 // positive offset avoids UNIQUE(revision_id, order_index) collisions while
 // swapping adjacent Cues.
 func (s *Store) ReorderDraftCues(ctx context.Context, revisionID string, cueIDs []string) ([]domain.Cue, error) {
+	return s.ReorderDraftCuesIfUnchanged(ctx, revisionID, cueIDs, nil)
+}
+
+// ReorderDraftCuesIfUnchanged checks the entire ordered identity list before
+// touching Cue positions or history, including changes after a Draft fork.
+func (s *Store) ReorderDraftCuesIfUnchanged(ctx context.Context, revisionID string, cueIDs, expected []string) ([]domain.Cue, error) {
 	if len(cueIDs) == 0 {
 		return nil, fmt.Errorf("%w: cue order cannot be empty", domain.ErrInvalidInput)
 	}
@@ -29,11 +37,12 @@ func (s *Store) ReorderDraftCues(ctx context.Context, revisionID string, cueIDs 
 		return nil, err
 	}
 
-	rows, err := tx.QueryContext(ctx, `SELECT cue_id FROM cues WHERE revision_id = ?`, revisionID)
+	rows, err := tx.QueryContext(ctx, `SELECT cue_id FROM cues WHERE revision_id = ? ORDER BY order_index`, revisionID)
 	if err != nil {
 		return nil, fmt.Errorf("list cue IDs for reorder: %w", err)
 	}
 	current := make(map[string]struct{})
+	order := make([]string, 0, len(cueIDs))
 	for rows.Next() {
 		var cueID string
 		if err := rows.Scan(&cueID); err != nil {
@@ -41,6 +50,7 @@ func (s *Store) ReorderDraftCues(ctx context.Context, revisionID string, cueIDs 
 			return nil, fmt.Errorf("scan cue ID for reorder: %w", err)
 		}
 		current[cueID] = struct{}{}
+		order = append(order, cueID)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -48,6 +58,12 @@ func (s *Store) ReorderDraftCues(ctx context.Context, revisionID string, cueIDs 
 	}
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("close cue reorder rows: %w", err)
+	}
+	if expected != nil && !slices.Equal(order, expected) {
+		if err := capability.CheckWriteAuthorization(ctx, tx); err != nil {
+			return nil, err
+		}
+		return nil, domain.ErrConflict
 	}
 	if len(current) != len(cueIDs) {
 		return nil, fmt.Errorf("%w: reorder must contain every Cue exactly once", domain.ErrInvalidInput)

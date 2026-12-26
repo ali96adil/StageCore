@@ -1,7 +1,10 @@
 package httpapi
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/ali96adil/StageCore/internal/domain"
 	"github.com/ali96adil/StageCore/internal/projectaccess"
@@ -10,7 +13,8 @@ import (
 )
 
 type cueReorderRequest struct {
-	CueIDs []string `json:"cue_ids"`
+	CueIDs         []string        `json:"cue_ids"`
+	ExpectedCueIDs json.RawMessage `json:"expected_cue_ids,omitempty"`
 }
 
 func WithOperatorCueReorder(auth *userauth.Service, projectStore *store.Store) Option {
@@ -32,6 +36,9 @@ func withOperatorCueReorder(auth *userauth.Service, projectStore *store.Store, h
 			if !decodeBoundedJSON(w, r, &body) {
 				return
 			}
+			if !recheckProjectMutation(w, r, auth, session, userauth.PermissionProjectEdit, nil, projectaccess.CueEdit) {
+				return
+			}
 			project, err := projectStore.GetProject(r.Context(), r.PathValue("project_id"))
 			if err != nil {
 				writeProjectStoreError(w, err)
@@ -43,30 +50,63 @@ func withOperatorCueReorder(auth *userauth.Service, projectStore *store.Store, h
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error_code": "CUES_UNAVAILABLE"})
 				return
 			}
+			sourceOrder := make([]string, len(sourceCues))
+			remaining := make(map[string]bool, len(sourceCues))
+			for i, cue := range sourceCues {
+				sourceOrder[i] = cue.ID
+				remaining[cue.ID] = true
+			}
+			conflict := func(forked bool) {
+				check := recheckProjectMutation
+				if forked {
+					check = recheckCommittedProjectMutation
+				}
+				if !check(w, r, auth, session, userauth.PermissionProjectEdit, nil, projectaccess.CueEdit) {
+					return
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error_code": "CUE_ORDER_CHANGED", "draft_forked": forked, "retryable": false,
+					"effect_may_be_committed": forked,
+				})
+			}
+			if body.ExpectedCueIDs != nil {
+				var expected []string
+				if err := json.Unmarshal(body.ExpectedCueIDs, &expected); err != nil || expected == nil {
+					writeCueMutationError(w, domain.ErrInvalidInput)
+					return
+				}
+				if !slices.Equal(expected, sourceOrder) {
+					conflict(false)
+					return
+				}
+			}
 			if len(sourceCues) == 0 {
 				writeCueMutationError(w, domain.ErrInvalidInput)
 				return
 			}
-			sourceOrder := make(map[string]int, len(sourceCues))
-			for _, cue := range sourceCues {
-				sourceOrder[cue.ID] = cue.OrderIndex
-			}
-			if len(body.CueIDs) != len(sourceCues) {
-				writeCueMutationError(w, domain.ErrInvalidInput)
-				return
-			}
+			// Reject repeated, foreign and missing IDs before creating a Draft.
 			for _, cueID := range body.CueIDs {
-				if _, ok := sourceOrder[cueID]; !ok {
+				if !remaining[cueID] {
 					writeCueMutationError(w, domain.ErrInvalidInput)
 					return
 				}
+				delete(remaining, cueID)
+			}
+			if len(remaining) != 0 {
+				writeCueMutationError(w, domain.ErrInvalidInput)
+				return
 			}
 
 			writeCtx := store.WithCueDraftHistoryActor(
 				projectMutationContext(r, auth, session, userauth.PermissionProjectEdit, nil, projectaccess.CueEdit),
 				session.User.ID,
 			)
-			revision, draftForked, err := projectStore.EnsureProjectDraftWithStatus(writeCtx, project.ID, session.User.ID, "Operator Web Cue reorder after Publish")
+			revision, draftForked, mapping, err := projectStore.EnsureCueReorderDraft(writeCtx, project.ID, session.User.ID, sourceRevisionID)
+			if errors.Is(err, domain.ErrConflict) {
+				conflict(false)
+				return
+			}
 			if err != nil {
 				writeProjectStoreError(w, err)
 				return
@@ -75,27 +115,22 @@ func withOperatorCueReorder(auth *userauth.Service, projectStore *store.Store, h
 				hooks.AfterDraft()
 			}
 			orderedIDs := append([]string(nil), body.CueIDs...)
-			if revision.ID != sourceRevisionID {
-				forkedCues, err := projectStore.ListCues(r.Context(), revision.ID)
-				if err != nil {
-					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error_code": "CUES_UNAVAILABLE"})
-					return
-				}
-				bySourceOrder := make(map[int]string, len(forkedCues))
-				for _, cue := range forkedCues {
-					bySourceOrder[cue.OrderIndex] = cue.ID
-				}
-				for i, sourceID := range body.CueIDs {
-					mappedID := bySourceOrder[sourceOrder[sourceID]]
-					if mappedID == "" {
-						writeJSON(w, http.StatusConflict, map[string]any{"error_code": "CUE_FORK_MAPPING_FAILED"})
+			if draftForked {
+				for i, id := range orderedIDs {
+					orderedIDs[i] = mapping[id]
+					sourceOrder[i] = mapping[sourceOrder[i]]
+					if orderedIDs[i] == "" || sourceOrder[i] == "" {
+						conflict(true)
 						return
 					}
-					orderedIDs[i] = mappedID
 				}
 			}
 
-			cues, err := projectStore.ReorderDraftCues(writeCtx, revision.ID, orderedIDs)
+			cues, err := projectStore.ReorderDraftCuesIfUnchanged(writeCtx, revision.ID, orderedIDs, sourceOrder)
+			if errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrRevisionFrozen) {
+				conflict(draftForked)
+				return
+			}
 			if err != nil {
 				if writeProjectDraftMutationDenied(w, err, draftForked) {
 					return

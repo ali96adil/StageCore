@@ -480,6 +480,7 @@ async function renameProject(projectID, button) {
     (state.project?.project_id === projectID ? state.project : null);
   if (!canEdit() || !project || button?.disabled) return;
   const ar = localStorage.getItem("stagecore_locale") !== "en";
+  const expectedName = project.name;
   const value = prompt(ar ? "الاسم الجديد للمشروع:" : "New Project name:", project.name);
   if (value === null) return;
   const name = value.trim();
@@ -492,13 +493,12 @@ async function renameProject(projectID, button) {
   if (button) button.disabled = true;
   const current = captureOperatorView();
   try {
-    const updated = await api(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
-      method: "PATCH", json: {name},
+    await api(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
+      method: "PATCH", json: {name, expected_name: expectedName},
     });
     if (!current()) return;
     if (!await loadProjects() || !current()) return;
     if (state.project?.project_id === projectID) {
-      state.project = updated.project;
       updateWorkspaceProject();
     }
     if (state.page === "projects") renderProjects();
@@ -510,6 +510,11 @@ async function renameProject(projectID, button) {
       "Project renamed without changing Cues or the Published Snapshot.", "success");
   } catch (error) {
     if (!current()) return;
+    if (error.status === 409 && error.payload?.error_code === "PROJECT_NAME_CHANGED") {
+      setMessage(globalMessage, ar ? "تغيّر اسم المشروع. حدّث القائمة وراجع الاسم قبل إعادة المحاولة." :
+        "Project name changed. Reload and review the current name before renaming.", "warn");
+      return;
+    }
     setMessage(globalMessage, errorMessage(error), "error");
   } finally {
     if (button) button.disabled = false;
@@ -1595,12 +1600,16 @@ async function moveCue(id, delta) {
   try {
     await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/cues/reorder`, {
       method: "POST",
-      json: { cue_ids: ordered.map((cue) => cue.cue_id) },
+      json: { cue_ids: ordered.map((cue) => cue.cue_id), expected_cue_ids: state.cues.map(cue => cue.cue_id) },
     });
     if (!viewCurrent()) return;
     await renderCues("Cue order updated.");
   } catch (error) {
     if (!viewCurrent()) return;
+    if (error.payload?.error_code === "CUE_ORDER_CHANGED") {
+      await renderCues("Cue order changed. Review the refreshed list before moving again.", "warn");
+      return;
+    }
     setMessage(globalMessage, errorMessage(error), "error");
   }
 }

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -26,7 +27,8 @@ type duplicateProjectRequest struct {
 }
 
 type renameProjectRequest struct {
-	Name string `json:"name"`
+	Name         string          `json:"name"`
+	ExpectedName json.RawMessage `json:"expected_name,omitempty"`
 }
 
 type projectView struct {
@@ -408,13 +410,23 @@ func registerOperatorProjectRoutes(mux *http.ServeMux, auth *userauth.Service, p
 			if !recheckProjectMutation(w, r, auth, session, renamePermission, access, projectaccess.ProjectRename) {
 				return
 			}
-			project, err := projectStore.RenameProject(projectMutationContext(r, auth, session, renamePermission, access, projectaccess.ProjectRename), r.PathValue("project_id"), body.Name)
+			var expected *string
+			if body.ExpectedName != nil {
+				if err := json.Unmarshal(body.ExpectedName, &expected); err != nil || expected == nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error_code": "PROJECT_NAME_BASELINE_INVALID"})
+					return
+				}
+			}
+			project, err := projectStore.RenameProjectIfUnchanged(projectMutationContext(r, auth, session, renamePermission, access, projectaccess.ProjectRename), r.PathValue("project_id"), body.Name, expected)
 			if err != nil {
 				if writeProjectMutationDenied(w, err) {
 					return
 				}
 				code, status := "PROJECT_RENAME_FAILED", http.StatusServiceUnavailable
 				switch {
+				case errors.Is(err, domain.ErrConflict):
+					w.Header().Set("Cache-Control", "no-store")
+					code, status = "PROJECT_NAME_CHANGED", http.StatusConflict
 				case errors.Is(err, domain.ErrInvalidInput):
 					code, status = "PROJECT_NAME_INVALID", http.StatusBadRequest
 				case errors.Is(err, domain.ErrNotFound):

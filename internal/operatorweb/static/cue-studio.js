@@ -1934,7 +1934,7 @@
         "Move Cue “" + cue.name + "” to position (1–" + ordered.length + ")"),
       String(sourceIndex + 1)
     );
-    if (raw === null) return;
+    if (raw === null || !current() || state.cues !== ordered) return;
     const value = raw.trim();
     const number = Number(value);
     if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(number) ||
@@ -1950,12 +1950,18 @@
     try {
       await api(`/api/v1/projects/${encodeURIComponent(state.project.project_id)}/cues/reorder`, {
         method: "POST",
-        json: { cue_ids: moved.map((entry) => entry.cue_id) },
+        json: { cue_ids: moved.map((entry) => entry.cue_id), expected_cue_ids: ordered.map(entry => entry.cue_id) },
       });
       if (!current()) return;
       await renderCues(tr("تم تحديث ترتيب الكيوهات في المسودة.", "Draft Cue order updated."));
     } catch (error) {
-      if (current()) setMessage(globalMessage, errorMessage(error), error?.status === 409 ? "warn" : "error");
+      if (!current()) return;
+      if (error.payload?.error_code === "CUE_ORDER_CHANGED") {
+        await renderCues(tr("تغيّر ترتيب الكيوهات. راجع القائمة المحدّثة قبل النقل.",
+          "Cue order changed. Review the refreshed list before moving again."), "warn");
+        return;
+      }
+      setMessage(globalMessage, errorMessage(error), error?.status === 409 ? "warn" : "error");
     }
   }
 

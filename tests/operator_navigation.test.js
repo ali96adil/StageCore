@@ -1179,3 +1179,95 @@ test("Runtime connection loss disables SHOW and withdraws the earlier verdict", 
   assert.equal(issues.hidden, true);
   assert.equal(state.runtimePreflightCheckedAt, 0);
 });
+
+test("rename reviews the displayed title and never replays a conflicting PATCH", async () => {
+  const {ctx, pending, calls, messages, state} = operatorFixture("projects");
+  const button = {};
+  const rename = ctx.renameProject("A", button);
+  await ctx.renameProject("A", button);
+  assert.equal(calls[0].options.json.expected_name, "Alpha");
+  pending.reject({status: 409, payload: {error_code: "PROJECT_NAME_CHANGED"}});
+  await rename;
+  assert.equal(calls.length, 1);
+  assert.match(messages[0], /Reload/);
+  assert.equal(button.disabled, false);
+  assert.equal(state.projects[0].name, "Alpha");
+});
+
+test("rename readback does not replace a newer title with the earlier PATCH response", async () => {
+  const {ctx, pending, state} = operatorFixture("projects");
+  const rename = ctx.renameProject("A", {});
+  ctx.api = async () => ({projects: [{project_id: "A", name: "Gamma"}]});
+  pending.resolve({project: {project_id: "A", name: "Beta"}});
+  await rename;
+  assert.equal(state.project.name, "Gamma");
+});
+
+for (const mode of ["arrow", "position"]) {
+  test(mode + " reorder sends the reviewed IDs and refreshes once on conflict", async () => {
+    const {ctx, pending, calls, renders, state} = operatorFixture();
+    const studio = operatorScript("cue-studio");
+    ctx.window = {prompt: () => "2"};
+    ctx.tr = (_, en) => en;
+    vm.runInNewContext(section(studio, "async function moveCueToPosition(", "function cueActionExecutionModeText("), ctx);
+    const move = mode === "arrow" ? ctx.moveCue("Q", 1) : ctx.moveCueToPosition(state.cues[0]);
+    assert.deepEqual(Array.from(calls[0].options.json.expected_cue_ids), ["Q", "R"]);
+    assert.deepEqual(Array.from(calls[0].options.json.cue_ids), ["R", "Q"]);
+    pending.reject({status: 409, payload: {error_code: "CUE_ORDER_CHANGED"}});
+    await move;
+    assert.equal(calls.length, 1);
+    assert.equal(renders.length, 1);
+    assert.equal(renders[0][1], "warn");
+  });
+}
+
+const lightingSource = operatorScript("lighting-authoring");
+test("lighting reorder keeps non-lighting positions and the reviewed global order", async () => {
+  const {ctx, pending, calls, renders} = operatorFixture("lighting-cues", section(lightingSource,
+    "async function moveCue(", "function showGlobalError("));
+  const first = {cue_id: "L1", order_index: 1}, last = {cue_id: "L2", order_index: 3};
+  Object.assign(ctx, {cueModel: {cues: [first, last]}, allCueModel: {cues: [first, {cue_id: "OSC"}, last]},
+    pid: () => "A", tx: String, renderLightingCues: ctx.renderCues});
+  const move = ctx.moveCue(last, "up");
+  assert.deepEqual(Array.from(calls[0].options.json.expected_cue_ids), ["L1", "OSC", "L2"]);
+  assert.deepEqual(Array.from(calls[0].options.json.cue_ids), ["L2", "OSC", "L1"]);
+  ctx.state.navigation = {};
+  pending.resolve({});
+  await move;
+  assert.deepEqual(renders, []);
+});
+
+for (const field of ["user", "csrf", "navigation"]) {
+  test("lighting translation cannot save after changing " + field, async () => {
+    const {ctx, pending, calls, state} = operatorFixture("lighting-cues", section(lightingSource,
+      "async function saveCue(", "async function duplicateCue("));
+    const button = {isConnected: true, disabled: false};
+    Object.assign(ctx, {pid: () => "A", readOperation: () => ({}), allCueModel: {cues: []},
+      document: {querySelector: () => ({isConnected: true, dataset: {}}),
+        getElementById: id => id === "lightingCueSave" ? button : {value: "Name"}}});
+    const save = ctx.saveCue();
+    await ctx.saveCue();
+    state[field] = {};
+    pending.resolve({actions: [{target_ref: "test"}]});
+    await save;
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].path, /cue-actions$/);
+  });
+}
+
+for (const fail of [false, true]) {
+  test("retired lighting model " + (fail ? "error" : "response") + " cannot replace another view", async () => {
+    const {ctx, pending, state} = operatorFixture("lighting-cues", section(lightingSource,
+      "async function renderLightingCues(", "function bindCueList("));
+    Object.assign(ctx, {setPage() {}, pid: () => "A", loadModels: () => pending.promise,
+      controllerModel: "original", cueModel: "original", allCueModel: "original"});
+    const render = ctx.renderLightingCues();
+    state.navigation = {};
+    if (fail) pending.reject(new Error("old project"));
+    else pending.resolve([{}, {}, {}]);
+    await render;
+    assert.equal(ctx.controllerModel, "original");
+    assert.equal(ctx.cueModel, "original");
+    assert.equal(ctx.content.innerHTML, "unchanged");
+  });
+}

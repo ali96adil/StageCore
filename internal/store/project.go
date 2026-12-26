@@ -87,6 +87,12 @@ func (s *Store) CreateProject(ctx context.Context, p CreateProjectParams) (domai
 // or physical media rename is required. This operation is safe during an
 // ongoing rehearsal/show because runtime references use IDs, not the title.
 func (s *Store) RenameProject(ctx context.Context, projectID, newName string) (domain.Project, error) {
+	return s.RenameProjectIfUnchanged(ctx, projectID, newName, nil)
+}
+
+// RenameProjectIfUnchanged compares the exact reviewed title in the write
+// transaction. A nil expectation preserves legacy callers.
+func (s *Store) RenameProjectIfUnchanged(ctx context.Context, projectID, newName string, expected *string) (domain.Project, error) {
 	projectID = strings.TrimSpace(projectID)
 	newName = strings.TrimSpace(newName)
 	if projectID == "" || newName == "" || len([]rune(newName)) > 160 ||
@@ -101,6 +107,12 @@ func (s *Store) RenameProject(ctx context.Context, projectID, newName string) (d
 	current, err := getProject(ctx, tx, projectID)
 	if err != nil {
 		return domain.Project{}, err
+	}
+	if expected != nil && *expected != current.Name {
+		if err := capability.CheckWriteAuthorization(ctx, tx); err != nil {
+			return domain.Project{}, err
+		}
+		return domain.Project{}, domain.ErrConflict
 	}
 	if current.Name != newName {
 		now := s.clock.Now().UTC()

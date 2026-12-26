@@ -61,6 +61,25 @@ func TestRenameOriginalAndDuplicatedProjectPreservesStableReferences(t *testing.
 	if res := rename("00000000-0000-7000-8000-000000000000", `{"name":"missing"}`,owner.CSRFToken); res.Code!=http.StatusNotFound {
 		t.Fatalf("rename missing id=%d body=%s",res.Code,res.Body.String())
 	}
+	for _, invalid := range []string{"null", "42", "[]"} {
+		res := rename(original.ID, `{"name":"rejected","expected_name":`+invalid+`}`, owner.CSRFToken)
+		if res.Code != http.StatusBadRequest {
+			t.Fatalf("invalid name baseline: %d %s", res.Code, res.Body)
+		}
+	}
+	res := rename(original.ID, `{"name":"اسم مؤقت","expected_name":"قرية صالح"}`, owner.CSRFToken)
+	if res.Code != http.StatusOK {
+		t.Fatalf("conditional rename: %d %s", res.Code, res.Body)
+	}
+	res = rename(original.ID, `{"name":"stale","expected_name":"قرية صالح"}`, owner.CSRFToken)
+	if res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "PROJECT_NAME_CHANGED") ||
+		strings.Contains(res.Body.String(), "اسم مؤقت") || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected stale rename result: %d %s", res.Code, res.Body)
+	}
+	currentProject, readErr := projectStore.GetProject(ctx, original.ID)
+	if readErr != nil || currentProject.Name != "اسم مؤقت" || currentProject.CurrentRevisionID != revision.ID {
+		t.Fatalf("stale rename changed project: %+v, %v", currentProject, readErr)
+	}
 	for _, spec := range []struct{ id, name string }{
 		{original.ID, "قرية صالح — العرض المسرحي"},
 		{duplicate.ID, "إعادة إنتاج"},
