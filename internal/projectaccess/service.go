@@ -50,6 +50,7 @@ var permissionSet = map[Permission]bool{
 }
 
 var (
+	ErrGrantChanged = errors.New("projectaccess: permissions changed")
 	ErrDenied = errors.New("projectaccess: permission denied")
 	ErrInvalid = errors.New("projectaccess: invalid grant request")
 	ErrNotFound = errors.New("projectaccess: user or project does not exist")
@@ -71,14 +72,34 @@ func New(db *sql.DB) (*Service, error) {
 // This method is not an HTTP endpoint: a separate authenticated Owner-only,
 // audited route must be reviewed before it is exposed to operators.
 func (s *Service) SetPermissions(ctx context.Context, actingOwnerID, targetUserID, projectID string, permissions []Permission) error {
-	return s.setPermissions(ctx, actingOwnerID, targetUserID, projectID, permissions, nil, nil)
+	return s.setPermissions(ctx, actingOwnerID, targetUserID, projectID, permissions, nil, nil, nil)
 }
 
 // SetPermissionsAudited requires an audit record in the same database
 // transaction as the grant mutation. It must be used by the Owner HTTP API,
 // unlike the internal fixture helper above; on failure nothing is committed.
 func (s *Service) SetPermissionsAudited(ctx context.Context, actingOwnerID, targetUserID, projectID string, permissions []Permission, audit *securityaudit.Service) error {
+	return s.SetPermissionsAuditedWithBaseline(ctx, actingOwnerID, targetUserID, projectID, permissions, nil, audit)
+}
+
+// SetPermissionsAuditedWithBaseline compares the exact reviewed set in the
+// same transaction as replacement or revocation. A nil baseline preserves
+// unconditional replacement for existing clients. An empty slice requires NONE.
+func (s *Service) SetPermissionsAuditedWithBaseline(ctx context.Context, actingOwnerID, targetUserID, projectID string, permissions, expected []Permission, audit *securityaudit.Service) error {
 	if audit == nil { return ErrInvalid }
+	var seen map[Permission]bool
+	if expected != nil {
+		seen = make(map[Permission]bool, len(expected))
+		for _, p := range expected {
+			if !permissionSet[p] || seen[p] {
+				return ErrInvalid
+			}
+			seen[p] = true
+		}
+		if len(expected) > 0 && !seen[ProjectView] {
+			return ErrInvalid
+		}
+	}
 	// Secret Store redaction queries SQLite. StageCore has one DB connection,
 	// therefore prepare audit metadata BEFORE opening the grant transaction.
 	grantNames := make([]string, 0, len(permissions))
@@ -90,10 +111,10 @@ func (s *Service) SetPermissionsAudited(ctx context.Context, actingOwnerID, targ
 		Metadata: map[string]any{"target_user_id": targetUserID, "permissions": grantNames},
 	})
 	if err != nil { return fmt.Errorf("prepare Project access audit: %w", err) }
-	return s.setPermissions(ctx, actingOwnerID, targetUserID, projectID, permissions, audit, &prepared)
+	return s.setPermissions(ctx, actingOwnerID, targetUserID, projectID, permissions, seen, audit, &prepared)
 }
 
-func (s *Service) setPermissions(ctx context.Context, actingOwnerID, targetUserID, projectID string, permissions []Permission, audit *securityaudit.Service, prepared *securityaudit.PreparedEvent) error {
+func (s *Service) setPermissions(ctx context.Context, actingOwnerID, targetUserID, projectID string, permissions []Permission, expected map[Permission]bool, audit *securityaudit.Service, prepared *securityaudit.PreparedEvent) error {
 	if s == nil { return ErrInvalid }
 	actingOwnerID = strings.TrimSpace(actingOwnerID)
 	targetUserID = strings.TrimSpace(targetUserID)
@@ -151,6 +172,25 @@ func (s *Service) setPermissions(ctx context.Context, actingOwnerID, targetUserI
 	err = tx.QueryRowContext(ctx, `SELECT 1 FROM projects WHERE project_id = ?`, projectID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) { return ErrNotFound }
 	if err != nil { return fmt.Errorf("read target project: %w", err) }
+
+	if expected != nil {
+		if err := capability.CheckWriteAuthorization(ctx, tx); err != nil {
+			return err
+		}
+		current, err := readProjectGrants(ctx, tx, projectID, targetUserID)
+		if err != nil {
+			return err
+		}
+		// Both sets contain unique, validated capabilities.
+		if len(current) != len(expected) {
+			return ErrGrantChanged
+		}
+		for _, permission := range current {
+			if !expected[permission] {
+				return ErrGrantChanged
+			}
+		}
+	}
 
 	if len(unique) == 0 {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM project_memberships WHERE project_id = ? AND user_id = ?`, projectID, targetUserID); err != nil {
@@ -316,7 +356,13 @@ func (s *Service) PermissionsForUser(ctx context.Context, actingOwnerID, targetU
 		`SELECT 1 FROM local_users WHERE user_id=?`,targetUserID).Scan(&exists)
 	if errors.Is(err,sql.ErrNoRows){return nil,ErrNotFound}
 	if err!=nil{return nil,fmt.Errorf("validate grant target: %w",err)}
-	rows,err:=s.db.QueryContext(ctx,
+	return readProjectGrants(ctx, s.db, projectID, targetUserID)
+}
+
+func readProjectGrants(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, projectID, targetUserID string) ([]Permission, error) {
+	rows,err:=q.QueryContext(ctx,
 		`SELECT permission FROM project_permission_grants
 		 WHERE project_id=? AND user_id=? ORDER BY permission`,
 		projectID,targetUserID)

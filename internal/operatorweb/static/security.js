@@ -391,8 +391,8 @@ async function renderSecurity() {
       saving = loadButton.disabled = saveButton.disabled = levelSelect.disabled = true;
       let submitted = false;
       try {
-        // Best-effort conflict detection. The Hub remains responsible for
-        // authorization and session locking inside the write transaction.
+        // Catch a stale review early. The Hub checks this set again inside
+        // the write transaction, including when the reviewed set is empty.
         const latest = await api(request.path);
         if (!matches(request)) return;
         if (fingerprint(latest, request) !== request.baseline || levelSelect.value !== level || !allowed(level)) {
@@ -401,7 +401,7 @@ async function renderSecurity() {
         }
         submitted = true;
         const result = await api(request.path, {
-          method: "PUT", json: { access_level: level },
+          method: "PUT", json: { access_level: level, expected_permissions: latest.permissions || [] },
         });
         if (!matches(request)) return;
         const stored = fingerprint(result, request);
@@ -414,6 +414,10 @@ async function renderSecurity() {
         currentStatus.textContent = `Saved ${level}. PREPARED_NOT_ENFORCED. Fine-grained permissions: ${(result.permissions || []).join(", ") || "none"}.`;
       } catch (error) {
         if (!matches(request)) return;
+        if (submitted && error.status === 409 && error.payload?.error_code === "PROJECT_ACCESS_CHANGED") {
+          reset("Access changed. Reload and review before saving.");
+          return;
+        }
         const uncertain = submitted && (!error.status || error.status >= 500 ||
           error.payload?.effect_may_have_been_committed || error.payload?.effect_may_be_committed);
         reset(uncertain ? "Access may have been saved. Reload current access before trying again." : errorMessage(error));

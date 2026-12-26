@@ -97,8 +97,9 @@ func registerProjectAccessRoutes(mux *http.ServeMux, auth *userauth.Service,
 			}
 
 			var request struct {
-				Permissions json.RawMessage `json:"permissions"`
-				AccessLevel *string         `json:"access_level"`
+				Permissions         json.RawMessage `json:"permissions"`
+				ExpectedPermissions json.RawMessage `json:"expected_permissions"`
+				AccessLevel         *string         `json:"access_level"`
 			}
 			if !decodeBoundedJSON(w, r, &request) {
 				return
@@ -131,6 +132,14 @@ func registerProjectAccessRoutes(mux *http.ServeMux, auth *userauth.Service,
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error_code": "PROJECT_ACCESS_PERMISSIONS_INVALID"})
 				return
 			}
+			var expected []projectaccess.Permission
+			if request.ExpectedPermissions != nil {
+				// JSON null must never silently disable conflict detection.
+				if err := json.Unmarshal(request.ExpectedPermissions, &expected); err != nil || expected == nil || len(expected) > 32 {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error_code": "PROJECT_ACCESS_BASELINE_INVALID"})
+					return
+				}
+			}
 			// This mutation and its success audit event commit in ONE DB
 			// transaction. If audit fails, no Project grant is changed.
 			writeCtx := capability.WithWriteAuthorization(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
@@ -147,7 +156,7 @@ func registerProjectAccessRoutes(mux *http.ServeMux, auth *userauth.Service,
 				}
 				return err
 			})
-			err = access.SetPermissionsAudited(writeCtx, session.User.ID, userID, projectID, permissions, audit)
+			err = access.SetPermissionsAuditedWithBaseline(writeCtx, session.User.ID, userID, projectID, permissions, expected, audit)
 			if errors.Is(err, domain.ErrShowConfigurationLocked) {
 				writeJSON(w, http.StatusLocked, map[string]any{
 					"error_code": "PROJECT_ACCESS_SESSION_ACTIVE", "session_type": active,
@@ -186,6 +195,9 @@ func registerProjectAccessRoutes(mux *http.ServeMux, auth *userauth.Service,
 
 func writeProjectAccessError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, projectaccess.ErrGrantChanged):
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusConflict, map[string]any{"error_code": "PROJECT_ACCESS_CHANGED"})
 	case errors.Is(err, projectaccess.ErrDenied):
 		writeJSON(w, http.StatusForbidden, map[string]any{"error_code": "PROJECT_ACCESS_DENIED"})
 	case errors.Is(err, projectaccess.ErrNotFound):

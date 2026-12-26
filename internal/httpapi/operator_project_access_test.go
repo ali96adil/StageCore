@@ -305,3 +305,83 @@ func TestProjectAccessSuppressesPreflightErrorsAfterOwnerSessionRevocation(t *te
 		})
 	}
 }
+
+func TestProjectAccessConditionalGrantReplacement(t *testing.T) {
+	f := setupProjectAccessAPI(t)
+	put := func(project, user, body string, want int) {
+		t.Helper()
+		res := callProjectAccess(t, f, &f.owner, http.MethodPut, project, user, body, true)
+		if res.Code != want {
+			t.Fatalf("%s: got %d, want %d: %s", body, res.Code, want, res.Body)
+		}
+		if want == http.StatusConflict {
+			if res.Header().Get("Cache-Control") != "no-store" || !strings.Contains(res.Body.String(), "PROJECT_ACCESS_CHANGED") || strings.Contains(res.Body.String(), "permissions") {
+				t.Fatalf("unexpected conflict response: %s", res.Body)
+			}
+		}
+	}
+	checkAudit := func(want int) {
+		t.Helper()
+		records, err := f.audit.List(context.Background(), 40)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, record := range records {
+			if record.EventType == "project.permissions.replace" {
+				count++
+			}
+		}
+		if count != want {
+			t.Fatalf("got %d replacement events, want %d", count, want)
+		}
+	}
+	const create = `{"permissions":["show.go","project.view"],"expected_permissions":[]}`
+	const revoke = `{"access_level":"NONE","expected_permissions":["show.go","project.view"]}`
+	put(f.projectID, f.operatorID, create, http.StatusOK)
+	put(f.otherID, f.operatorID, create, http.StatusOK)
+	put(f.projectID, f.viewerID, `{"access_level":"VIEW","expected_permissions":[]}`, http.StatusOK)
+	for _, raw := range []string{`null`, `{}`, `"NONE"`, `[null]`, `["show.go"]`, `["project.view","unknown"]`, `["project.view","project.view"]`} {
+		put(f.projectID, f.operatorID, `{"permissions":[],"expected_permissions":`+raw+`}`, http.StatusBadRequest)
+	}
+	put(f.projectID, f.operatorID, `{"access_level":"VIEW","expected_permissions":[]}`, http.StatusConflict)
+	put(f.projectID, f.operatorID, `{"permissions":[],"expected_permissions":["project.view","media.read"]}`, http.StatusConflict)
+	checkAudit(3)
+	// The reviewed list is deliberately in reverse DB order.
+	put(f.projectID, f.operatorID, revoke, http.StatusOK)
+	put(f.projectID, f.operatorID, `{"access_level":"OPERATE","expected_permissions":["show.go","project.view"]}`, http.StatusConflict)
+	put(f.otherID, f.operatorID, revoke, http.StatusOK)
+	put(f.projectID, f.operatorID, create, http.StatusOK)
+	checkAudit(6)
+}
+
+func TestProjectAccessConcurrentRevocationWinsDuringBodyRead(t *testing.T) {
+	f := setupProjectAccessAPI(t)
+	put := func(body string) {
+		t.Helper()
+		res := callProjectAccess(t, f, &f.owner, http.MethodPut, f.projectID, f.operatorID, body, true)
+		if res.Code != http.StatusOK {
+			t.Fatalf("setup or competing write: %d %s", res.Code, res.Body)
+		}
+	}
+	put(`{"permissions":["project.view"]}`)
+	req := authenticatedMutationRequest(t, http.MethodPut,
+		"/api/v1/projects/"+f.projectID+"/access/users/"+f.operatorID,
+		[]byte(`{"access_level":"OPERATE","expected_permissions":["project.view"]}`), f.owner.Token, f.owner.CSRFToken)
+	req.Body = &firmwareUploadRevokeReader{ReadCloser: req.Body, revoke: func() {
+		put(`{"access_level":"NONE","expected_permissions":["project.view"]}`)
+	}}
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale replacement: %d %s", rec.Code, rec.Body)
+	}
+	res := callProjectAccess(t, f, &f.owner, http.MethodGet, f.projectID, f.operatorID, "", false)
+	var got struct {
+		Level  string   `json:"access_level"`
+		Grants []string `json:"permissions"`
+	}
+	if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &got) != nil || got.Level != "NONE" || len(got.Grants) != 0 {
+		t.Fatalf("revocation lost: %d %s", res.Code, res.Body)
+	}
+}

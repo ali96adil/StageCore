@@ -179,7 +179,7 @@ test("Owner can load and save one prepared access level through the gated form",
   await ui.listeners.get("projectAccessGrantForm:submit")({preventDefault() {}});
   const write = calls.find((call) => call.options.method === "PUT");
   assert.equal(write.path, "/api/v1/projects/show-1/access/users/operator-1");
-  assert.deepEqual(JSON.parse(JSON.stringify(write.options.json)), {access_level: "EDIT"});
+  assert.deepEqual(JSON.parse(JSON.stringify(write.options.json)), {access_level: "EDIT", expected_permissions: ["project.view", "media.read"]});
   assert.match(ui.elements.get("projectAccessCurrent").textContent, /Saved EDIT\. PREPARED_NOT_ENFORCED/);
 });
 
@@ -295,7 +295,7 @@ test("grant editor is visibly gated and confirms not-enforced writes", () => {
   assert.match(source, /model\.projectAccess\?\.enforced === false/);
   assert.match(source, /PREPARED · NOT ENFORCED/);
   assert.match(source, /not rely on them to restrict Project, Cue, Vault, device, or Show access/i);
-  assert.match(source, /json: \{ access_level: level \}/);
+  assert.match(source, /json: \{ access_level: level, expected_permissions: latest.permissions/);
   assert.match(source, /Store \$\{level\} access for this account\?/);
   assert.match(source, /result\.phase !== "PREPARED_NOT_ENFORCED"/);
 });
@@ -346,7 +346,7 @@ async function grantFixture(role = "OPERATOR") {
     if (path.endsWith("/security/users")) return {users: [{user_id: "u", username: "test", role, enabled: true}]};
     if (!path.includes("/access/users/")) return basePayload(path);
     calls.push(options.method || "GET");
-    return options.method === "PUT" ? h.write(options.json.access_level) : h.read();
+    return options.method === "PUT" ? h.write(options.json.access_level, options.json.expected_permissions) : h.read();
   };
   const ui = await renderSecurityHarness(api);
   ui.context.errorMessage = error => error.message;
@@ -471,4 +471,39 @@ test("Viewer levels are verified again at submit", async () => {
   h.edit("MANAGE");
   await h.submit();
   assert.deepEqual(h.calls, ["GET"]);
+});
+
+for (const [level, permissions] of [["NONE", []], ["CUSTOM", ["project.view", "show.go"]]]) {
+  test(`saving from ${level} sends the reviewed set, including an explicit empty array`, async () => {
+    const h = await grantFixture();
+    Object.assign(h.initial, {access_level: level, permissions});
+    let sent;
+    h.write = (requested, expected) => {
+      sent = expected;
+      return {...h.initial, access_level: requested};
+    };
+    await h.load();
+    h.edit();
+    await h.submit();
+    assert.deepEqual(Array.from(sent), permissions);
+    assert.match(h.status.textContent, /Saved EDIT/);
+  });
+}
+
+test("a conflict after the last GET retires the review until an explicit reload", async () => {
+  const h = await grantFixture();
+  await h.load();
+  h.edit("NONE");
+  h.write = () => { throw Object.assign(new Error("Conflict"), {
+    status: 409, payload: {error_code: "PROJECT_ACCESS_CHANGED"},
+  }); };
+  await h.submit();
+  await h.submit();
+  assert.deepEqual(h.calls, ["GET", "GET", "PUT"]);
+  assert.match(h.status.textContent, /changed.*Reload/);
+  assert.ok(h.save.disabled && h.level.disabled);
+  h.read = () => ({...h.initial, access_level: "NONE", permissions: []});
+  await h.load();
+  assert.equal(h.level.disabled, false);
+  assert.match(h.status.textContent, /Current: NONE/);
 });

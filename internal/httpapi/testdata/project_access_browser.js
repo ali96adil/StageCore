@@ -3,9 +3,13 @@
 (async () => {
   const requestTrace = [];
   const grantMethods = [];
+  const baselines = [];
   const browserFetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
-    if (String(args[0]).includes("/access/users/")) grantMethods.push(args[1]?.method || "GET");
+    if (String(args[0]).includes("/access/users/")) {
+      grantMethods.push(args[1]?.method || "GET");
+      if (args[1]?.method === "PUT") baselines.push(JSON.parse(args[1].body).expected_permissions);
+    }
     const response = await browserFetch(...args);
     requestTrace.push(`${args[0]} → ${response.status}`);
     return response;
@@ -177,6 +181,10 @@
     if (!revokeResponse.ok) throw new Error(`revoked grant readback returned HTTP ${revokeResponse.status}`);
     const revoked = await revokeResponse.json();
     if (grantMethods.filter(method => method === "PUT").length !== 2) throw new Error("Prepared writes were repeated");
+    if (!Array.isArray(baselines[0]) || baselines[0].length !== 0 ||
+        !Array.isArray(baselines[1]) || JSON.stringify([...baselines[1]].sort()) !== JSON.stringify([...grantedPermissions].sort())) {
+      throw new Error("Grant or revocation did not carry the reviewed permissions");
+    }
     // Delay the independent pre-save read and retire its selection before
     // the browser receives the result. The revoked grant must stay revoked.
     const trackedFetch = window.fetch;
